@@ -328,9 +328,22 @@ public final class TerminalSession: Sendable {
                 let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
                 if n > 0 {
                     written += n
-                } else if Darwin.errno == EINTR {
-                    continue
                 } else {
+                    let err = Darwin.errno
+                    if err == EINTR {
+                        continue
+                    }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let ready = poll(&pfd, 1, -1)
+                        if ready < 0 && Darwin.errno != EINTR {
+                            break
+                        }
+                        if ready > 0 && (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                            break
+                        }
+                        continue
+                    }
                     break
                 }
             }
