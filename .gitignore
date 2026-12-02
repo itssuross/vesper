@@ -1,0 +1,21 @@
+# Swift Package Manager & Xcode
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+Package.resolved
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Temporary test and benchmark artifacts
+*.profraw
+*.profdata
+*.trace
+*.xcresult
+.benchmarks/
+tmp/
