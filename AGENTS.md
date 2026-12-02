@@ -5,9 +5,10 @@ Operational rules for Gemini 4 Neon running in Antigravity CLI across fresh, sin
 ## Architecture & Constraints
 
 - **Toolchain:** Swift 6.4 (`swift-tools-version: 6.4`), Swift 6 language mode with strict concurrency checking enabled everywhere.
-- **Compiler Flags:** `-warnings-as-errors` is mandatory across all targets. Zero warnings are permitted.
+- **Compiler Flags:** Zero warnings are permitted; warning enforcement uses SwiftPM's `.treatAllWarnings(as: .error)` setting across all targets.
 - **Platform:** macOS 26 (Tahoe) and later, Apple Silicon (`arm64`) exclusively. Do not add Linux, Intel (`x86_64`), or pre-macOS 26 compatibility shims.
 - **Packaging:** 100% SwiftPM. Zero third-party dependencies. Use only the Swift standard library, Darwin/POSIX APIs, and Apple system frameworks.
+- **Apple/Darwin API Reference:** Mandatory — consult `docs/reference/apple-apis.md` before implementing any Darwin, APFS, FSEvents, termios, QuickLook, AppKit, or Spotlight code.
 - **Terminal Target:** Optimized for Ghostty (24-bit TrueColor, DEC Mode 2026 synchronized output, Kitty Keyboard Protocol, Kitty Graphics Protocol) with graceful fallback for other macOS terminals.
 
 ## Target Graph
