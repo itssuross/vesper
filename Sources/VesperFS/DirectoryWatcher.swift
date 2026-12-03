@@ -1,8 +1,19 @@
 import CoreServices
 import Darwin
 import Dispatch
+import VesperCore
 
 public struct FSEventBatch: Sendable, Equatable {
+    public static let rescanFlagsMask: UInt32 =
+        UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        | UInt32(kFSEventStreamEventFlagUserDropped)
+        | UInt32(kFSEventStreamEventFlagKernelDropped)
+        | UInt32(kFSEventStreamEventFlagEventIdsWrapped)
+        | UInt32(kFSEventStreamEventFlagHistoryDone)
+        | UInt32(kFSEventStreamEventFlagRootChanged)
+        | UInt32(kFSEventStreamEventFlagMount)
+        | UInt32(kFSEventStreamEventFlagUnmount)
+
     public let paths: [String]
     public let flags: [UInt32]
 
@@ -21,6 +32,17 @@ public enum VnodeEvent: Sendable, Equatable {
 }
 
 public enum DirectoryWatcher {
+    public static func canonicalPath(of path: String) -> String {
+        let normalized = ExplorerState.normalizePath(path)
+        guard !normalized.isEmpty else { return normalized }
+        // SAFETY: realpath(path, nil) returns a malloc-allocated NUL-terminated buffer owned by the caller.
+        guard let resolved = realpath(normalized, nil) else {
+            return normalized
+        }
+        defer { free(resolved) }
+        return ExplorerState.normalizePath(String(cString: resolved))
+    }
+
     private final class FSEventContextBox: Sendable {
         let continuation: AsyncStream<FSEventBatch>.Continuation
 
