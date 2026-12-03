@@ -550,7 +550,6 @@ public enum PaneRenderer {
         for (idx, ch) in name.enumerated() {
             let w = DisplayWidth.cellWidth(of: ch)
             if w == 0 { continue }
-            if used + w > budget { break }
 
             let cellStyle = matchedIndices.contains(idx) ? highlightStyle : normalStyle
             let cell = Cell.make(
@@ -560,15 +559,19 @@ public enum PaneRenderer {
                 fg: cellStyle.fg,
                 bg: cellStyle.bg
             )
+            let actualWidth = Int(cell.width)
+            if actualWidth == 0 { continue }
+            if used + actualWidth > budget { break }
+
             buffer.setCell(x: cursorX, y: y, cell)
-            if w == 2 {
+            if actualWidth == 2 {
                 buffer.setCell(x: cursorX + 1, y: y, Cell.continuation(bg: cellStyle.bg))
             }
-            cursorX += w
-            used += w
+            cursorX += actualWidth
+            used += actualWidth
         }
 
-        if needsTruncation && used + ellipsisWidth <= maxWidth {
+        if needsTruncation {
             let cell = Cell.make(
                 ellipsis,
                 width: UInt8(ellipsisWidth),
@@ -576,9 +579,12 @@ public enum PaneRenderer {
                 fg: normalStyle.fg,
                 bg: normalStyle.bg
             )
-            buffer.setCell(x: cursorX, y: y, cell)
-            if ellipsisWidth == 2 {
-                buffer.setCell(x: cursorX + 1, y: y, Cell.continuation(bg: normalStyle.bg))
+            let actualEllipsisWidth = Int(cell.width)
+            if actualEllipsisWidth > 0 && used + actualEllipsisWidth <= maxWidth {
+                buffer.setCell(x: cursorX, y: y, cell)
+                if actualEllipsisWidth == 2 {
+                    buffer.setCell(x: cursorX + 1, y: y, Cell.continuation(bg: normalStyle.bg))
+                }
             }
         }
     }
