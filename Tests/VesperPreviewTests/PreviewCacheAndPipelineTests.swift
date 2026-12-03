@@ -1,9 +1,11 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
 import VesperCore
+import VesperFS
 import VesperPreview
 
 final class PreviewCacheAndPipelineTests: XCTestCase {
@@ -212,6 +214,92 @@ final class PreviewCacheAndPipelineTests: XCTestCase {
             return XCTFail("Expected error for missing file")
         }
         XCTAssertFalse(message.isEmpty)
+    }
+
+    func testPipelinePreviewsDirectoryFileSpecialBrokenAndLoopSymlinks() async throws {
+        let pipeline = PreviewPipeline()
+
+        let realDir = tempDir.appendingPathComponent("target-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try Data("inside".utf8).write(to: realDir.appendingPathComponent("child.txt"))
+
+        let dirLink = tempDir.appendingPathComponent("dir-link")
+        try FileManager.default.createSymbolicLink(atPath: dirLink.path, withDestinationPath: "target-dir")
+
+        let realFile = tempDir.appendingPathComponent("target.txt")
+        try Data("line1\nline2\n".utf8).write(to: realFile)
+        let fileLink = tempDir.appendingPathComponent("file-link")
+        try FileManager.default.createSymbolicLink(atPath: fileLink.path, withDestinationPath: "target.txt")
+
+        let fifoURL = tempDir.appendingPathComponent("pipe.fifo")
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o600), 0)
+        let fifoLink = tempDir.appendingPathComponent("fifo-link")
+        try FileManager.default.createSymbolicLink(atPath: fifoLink.path, withDestinationPath: "pipe.fifo")
+
+        let brokenLink = tempDir.appendingPathComponent("broken-link")
+        try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "missing-target")
+
+        let loopA = tempDir.appendingPathComponent("loop-a")
+        let loopB = tempDir.appendingPathComponent("loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopA.path, withDestinationPath: "loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopB.path, withDestinationPath: "loop-a")
+
+        let scanned = try BulkDirectoryScanner.scan(path: tempDir.path)
+        let byName = Dictionary(uniqueKeysWithValues: scanned.map { ($0.name, $0) })
+
+        let dirLinkEntry = try XCTUnwrap(byName["dir-link"])
+        let dirLinkResult = await pipeline.load(PreviewRequest(entry: dirLinkEntry))
+        XCTAssertEqual(dirLinkResult.kind, .directory)
+        guard case .directory(let dirEntries, let totalCount) = dirLinkResult.content else {
+            return XCTFail("Expected directory preview for directory symlink, got \(dirLinkResult.content)")
+        }
+        XCTAssertEqual(totalCount, 1)
+        XCTAssertEqual(dirEntries.map(\.name), ["child.txt"])
+
+        // Also verify fallback stat guard when FileEntry was constructed without symlinkTargetKind.
+        let unhintedDirLink = FileEntry(
+            name: "dir-link",
+            fullPath: dirLink.path,
+            kind: .symlink,
+            isSymlink: true,
+            symlinkTarget: "target-dir"
+        )
+        let unhintedResult = await PreviewPipeline().load(PreviewRequest(entry: unhintedDirLink))
+        XCTAssertEqual(unhintedResult.kind, .directory)
+        guard case .directory(let fallbackEntries, _) = unhintedResult.content else {
+            return XCTFail("Expected directory preview for unhinted directory symlink")
+        }
+        XCTAssertEqual(fallbackEntries.map(\.name), ["child.txt"])
+
+        let fileLinkEntry = try XCTUnwrap(byName["file-link"])
+        let fileLinkResult = await pipeline.load(PreviewRequest(entry: fileLinkEntry))
+        XCTAssertEqual(fileLinkResult.kind, .text)
+        XCTAssertEqual(fileLinkResult.content, .text(lines: ["line1", "line2"], truncated: false))
+
+        let fifoLinkEntry = try XCTUnwrap(byName["fifo-link"])
+        let fifoLinkResult = await pipeline.load(PreviewRequest(entry: fifoLinkEntry))
+        XCTAssertEqual(fifoLinkResult.kind, .binary)
+        guard case .metadataOnly(let fifoMeta) = fifoLinkResult.content else {
+            return XCTFail("Expected metadataOnly for FIFO symlink, got \(fifoLinkResult.content)")
+        }
+        XCTAssertEqual(fifoMeta.typeIdentifier, "public.fifo")
+        XCTAssertEqual(fifoMeta.symlinkTarget, "pipe.fifo")
+
+        let brokenEntry = try XCTUnwrap(byName["broken-link"])
+        let brokenResult = await pipeline.load(PreviewRequest(entry: brokenEntry))
+        guard case .metadataOnly(let brokenMeta) = brokenResult.content else {
+            return XCTFail("Expected metadataOnly for dangling symlink, got \(brokenResult.content)")
+        }
+        XCTAssertEqual(brokenMeta.symlinkTarget, "missing-target")
+        XCTAssertTrue(brokenMeta.typeDescription.localizedCaseInsensitiveContains("broken"))
+
+        let loopEntry = try XCTUnwrap(byName["loop-a"])
+        let loopResult = await pipeline.load(PreviewRequest(entry: loopEntry))
+        guard case .metadataOnly(let loopMeta) = loopResult.content else {
+            return XCTFail("Expected metadataOnly for symlink loop, got \(loopResult.content)")
+        }
+        XCTAssertEqual(loopMeta.symlinkTarget, "loop-b")
+        XCTAssertTrue(loopMeta.typeDescription.localizedCaseInsensitiveContains("loop"))
     }
 
     private func makeKey(path: String, width: Int = 0, height: Int = 0) -> PreviewCacheKey {
