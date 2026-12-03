@@ -7,6 +7,36 @@ import VesperCore
 import VesperPreview
 import VesperTerminal
 
+private final class RuntimeEventCollector: Sendable {
+    private let state = Mutex<[RuntimeEvent]>([])
+
+    func append(_ event: RuntimeEvent) {
+        state.withLock { $0.append(event) }
+    }
+
+    func popAction(timeout: Duration) async -> ExplorerAction? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while true {
+            if let next = state.withLock({ list -> ExplorerAction? in
+                while !list.isEmpty {
+                    let event = list.removeFirst()
+                    if case .action(let action) = event {
+                        return action
+                    }
+                }
+                return nil
+            }) {
+                return next
+            }
+            if clock.now >= deadline {
+                return nil
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
 private final class DirectoryEventCollector: Sendable {
     private let state = Mutex<[String]>([])
 
@@ -298,6 +328,75 @@ final class EffectExecutorTests: XCTestCase {
 
         await executor.invalidatePreviewsForDirectoryChange(path: watched.path, selectedEntry: selectedEntry)
         XCTAssertNil(cache.get(selectedKey), "Modifying selected file must invalidate its preview")
+
+        await executor.cancelAll()
+        consumerTask.cancel()
+        continuation.finish()
+    }
+
+    func testCopyAndMoveRejectSymlinkSelfDescendantAndPreserveCutClipboardOnNoOp() async throws {
+        let root = try makeTempDir()
+        let canonicalRoot = root.resolvingSymlinksInPath()
+        let srcDir = canonicalRoot.appendingPathComponent("folder", isDirectory: true)
+        let insideDir = srcDir.appendingPathComponent("inside", isDirectory: true)
+        try FileManager.default.createDirectory(at: insideDir, withIntermediateDirectories: true)
+
+        let itemFile = srcDir.appendingPathComponent("item.txt")
+        try Data("payload".utf8).write(to: itemFile)
+
+        let shortcutToInside = canonicalRoot.appendingPathComponent("shortcut-inside")
+        try FileManager.default.createSymbolicLink(atPath: shortcutToInside.path, withDestinationPath: insideDir.path)
+
+        let dirAlias = canonicalRoot.appendingPathComponent("folder-alias")
+        try FileManager.default.createSymbolicLink(atPath: dirAlias.path, withDestinationPath: srcDir.path)
+
+        let (stream, continuation) = AsyncStream<RuntimeEvent>.makeStream(bufferingPolicy: .unbounded)
+        let collector = RuntimeEventCollector()
+        let consumerTask = Task {
+            for await event in stream {
+                collector.append(event)
+            }
+        }
+        let executor = EffectExecutor(
+            continuation: continuation,
+            capabilities: .standard
+        )
+        defer {
+            consumerTask.cancel()
+            continuation.finish()
+        }
+
+        let termSize = TerminalSize(rows: 24, cols: 80)
+
+        await executor.execute(
+            .copyPaths([srcDir.path], destinationDirectory: shortcutToInside.path),
+            terminalSize: termSize,
+            previewRect: nil
+        )
+        let copyAction = await collector.popAction(timeout: .seconds(2))
+        XCTAssertEqual(copyAction, .operationFailed(message: "Cannot copy directory into itself"))
+
+        await executor.execute(
+            .movePaths([srcDir.path], destinationDirectory: shortcutToInside.path),
+            terminalSize: termSize,
+            previewRect: nil
+        )
+        let moveSelfAction = await collector.popAction(timeout: .seconds(2))
+        XCTAssertEqual(moveSelfAction, .operationFailed(message: "Cannot move directory into itself"))
+
+        // Moving across a symlink alias pointing to the exact same parent directory must be a no-op that preserves cut clipboard.
+        var reducerState = ExplorerState(currentPath: dirAlias.path)
+        reducerState.clipboard = ClipboardState(mode: .cut, paths: [itemFile.path])
+        let pasteEffects = ExplorerReducer.reduce(state: &reducerState, action: .paste)
+        XCTAssertEqual(pasteEffects, [.movePaths([itemFile.path], destinationDirectory: dirAlias.path)])
+        XCTAssertEqual(reducerState.clipboard, ClipboardState(mode: .cut, paths: [itemFile.path]))
+
+        await executor.execute(pasteEffects, terminalSize: termSize, previewRect: nil)
+        let rawNoOpAction = await collector.popAction(timeout: .seconds(2))
+        let noOpAction = try XCTUnwrap(rawNoOpAction)
+        _ = ExplorerReducer.reduce(state: &reducerState, action: noOpAction)
+        XCTAssertEqual(reducerState.clipboard, ClipboardState(mode: .cut, paths: [itemFile.path]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: itemFile.path))
 
         await executor.cancelAll()
         consumerTask.cancel()
