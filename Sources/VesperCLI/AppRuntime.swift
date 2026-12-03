@@ -232,6 +232,7 @@ public enum AppRuntime {
             let imageBytes = imageLayer.update(
                 candidate: currentPreviewImage,
                 placement: output.imagePlacement,
+                terminalSize: terminalSize,
                 graphicsEnabled: graphicsEnabled
             )
             if !imageBytes.isEmpty {
