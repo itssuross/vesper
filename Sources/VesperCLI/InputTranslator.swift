@@ -218,7 +218,13 @@ public struct InputTranslator: Sendable {
     private static func isPrintableCharacter(_ ch: Character) -> Bool {
         guard !ch.isNewline else { return false }
         for scalar in ch.unicodeScalars {
-            if scalar.value < 0x20 || scalar.value == 0x7F {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                return false
+            }
+            if (v >= 0xE000 && v <= 0xF8FF)
+                || (v >= 0xF0000 && v <= 0xFFFFD)
+                || (v >= 0x100000 && v <= 0x10FFFD) {
                 return false
             }
         }
