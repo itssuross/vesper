@@ -12,6 +12,8 @@ public struct InputParser: Sendable {
         case bracketedPaste
     }
 
+    public static let maxPasteBytes = 65_536
+
     private static let pasteEndSentinel: [UInt8] = [0x1B, 0x5B, 0x32, 0x30, 0x31, 0x7E]
     private static let maxCSILength = 128
 
@@ -19,6 +21,7 @@ public struct InputParser: Sendable {
     private var utf8Buf: [UInt8] = []
     private var csiBuf: [UInt8] = []
     private var pasteBuf: [UInt8] = []
+    private var pasteSentinelMatched = 0
 
     public init() {
         utf8Buf.reserveCapacity(4)
@@ -118,25 +121,38 @@ public struct InputParser: Sendable {
             }
 
         case .bracketedPaste:
-            pasteBuf.append(byte)
-            let sentinel = Self.pasteEndSentinel
-            if pasteBuf.count >= sentinel.count {
-                let start = pasteBuf.count - sentinel.count
-                var matched = true
-                for i in 0..<sentinel.count {
-                    if pasteBuf[start + i] != sentinel[i] {
-                        matched = false
-                        break
-                    }
-                }
-                if matched {
-                    pasteBuf.removeLast(sentinel.count)
-                    let text = String(decoding: pasteBuf, as: UTF8.self)
-                    pasteBuf.removeAll(keepingCapacity: true)
-                    state = .ground
-                    events.append(.paste(text))
-                }
+            processBracketedPaste(byte, into: &events)
+        }
+    }
+
+    private mutating func processBracketedPaste(_ byte: UInt8, into events: inout [TerminalEvent]) {
+        // pasteEndSentinel ("\e[201~") has 6 pairwise distinct bytes, so mismatch resets to 0 or 1 (on ESC).
+        let sentinel = Self.pasteEndSentinel
+        if byte == sentinel[pasteSentinelMatched] {
+            pasteSentinelMatched += 1
+            if pasteSentinelMatched == sentinel.count {
+                let text = String(decoding: pasteBuf, as: UTF8.self)
+                pasteBuf.removeAll(keepingCapacity: false)
+                pasteSentinelMatched = 0
+                state = .ground
+                events.append(.paste(text))
             }
+            return
+        }
+
+        if pasteSentinelMatched > 0 {
+            let remaining = Self.maxPasteBytes - pasteBuf.count
+            if remaining > 0 {
+                let count = min(remaining, pasteSentinelMatched)
+                pasteBuf.append(contentsOf: sentinel[0..<count])
+            }
+            pasteSentinelMatched = 0
+        }
+
+        if byte == sentinel[0] {
+            pasteSentinelMatched = 1
+        } else if pasteBuf.count < Self.maxPasteBytes {
+            pasteBuf.append(byte)
         }
     }
 
@@ -236,7 +252,7 @@ public struct InputParser: Sendable {
             return parseKittyCSIu(params: params)
         }
 
-        let (p1, p2) = parseTwoParams(params)
+        guard let (p1, p2) = parseTwoParams(params) else { return nil }
         let mods = decodeModifiers(p2)
 
         switch final {
@@ -258,7 +274,8 @@ public struct InputParser: Sendable {
         case 0x7E:
             switch p1 {
             case 200:
-                pasteBuf.removeAll(keepingCapacity: true)
+                pasteBuf.removeAll(keepingCapacity: false)
+                pasteSentinelMatched = 0
                 state = .bracketedPaste
                 return nil
             case 1, 7: return .key(TerminalKey(code: .home, modifiers: mods))
@@ -301,30 +318,92 @@ public struct InputParser: Sendable {
         let codepointSub = splitSubparams(fields[0])
         guard let codepoint = parseDecimal(codepointSub[0]) else { return nil }
 
+        var shiftedCodepoint: Int?
+        if codepointSub.count >= 2 && !codepointSub[1].isEmpty {
+            guard let parsed = parseDecimal(codepointSub[1]) else { return nil }
+            shiftedCodepoint = parsed
+        }
+        if codepointSub.count >= 3 && !codepointSub[2].isEmpty {
+            guard parseDecimal(codepointSub[2]) != nil else { return nil }
+        }
+
         var modParam: Int?
         if fields.count >= 2 && !fields[1].isEmpty {
             let modSub = splitSubparams(fields[1])
-            modParam = parseDecimal(modSub[0])
-            if modSub.count >= 2, let eventType = parseDecimal(modSub[1]), eventType == 3 {
-                // Ignore Kitty key-release events.
-                return nil
+            if !modSub[0].isEmpty {
+                guard let parsedMod = parseDecimal(modSub[0]) else { return nil }
+                modParam = parsedMod
+            }
+            if modSub.count >= 2 && !modSub[1].isEmpty {
+                guard let eventType = parseDecimal(modSub[1]) else { return nil }
+                if eventType == 3 {
+                    return nil
+                }
             }
         }
 
-        let mods = decodeModifiers(modParam)
+        var mods = decodeModifiers(modParam)
+        let effectiveCodepoint: Int
+        if mods.contains(.shift), let shifted = shiftedCodepoint {
+            effectiveCodepoint = shifted
+        } else {
+            effectiveCodepoint = codepoint
+        }
 
         let code: TerminalKeyCode
-        switch codepoint {
+        switch effectiveCodepoint {
         case 27:
             code = .escape
-        case 13:
+        case 13, 57414:
             code = .enter
         case 9:
-            code = .tab
+            if mods.contains(.shift) {
+                mods.remove(.shift)
+                code = .backtab
+            } else {
+                code = .tab
+            }
         case 127, 8:
             code = .backspace
+        case 57399...57408:
+            guard let digitScalar = Unicode.Scalar(effectiveCodepoint - 57399 + 0x30) else { return nil }
+            code = .character(Character(digitScalar))
+        case 57409:
+            code = .character(".")
+        case 57410:
+            code = .character("/")
+        case 57411:
+            code = .character("*")
+        case 57412:
+            code = .character("-")
+        case 57413:
+            code = .character("+")
+        case 57415:
+            code = .character("=")
+        case 57416:
+            code = .character(",")
+        case 57417:
+            code = .left
+        case 57418:
+            code = .right
+        case 57419:
+            code = .up
+        case 57420:
+            code = .down
+        case 57421:
+            code = .pageUp
+        case 57422:
+            code = .pageDown
+        case 57423:
+            code = .home
+        case 57424:
+            code = .end
+        case 57426:
+            code = .delete
+        case 0xE000...0xF8FF, 0xF0000...0xFFFFD, 0x100000...0x10FFFD:
+            return nil
         default:
-            guard let scalar = Unicode.Scalar(codepoint) else { return nil }
+            guard let scalar = Unicode.Scalar(effectiveCodepoint) else { return nil }
             code = .character(Character(scalar))
         }
 
@@ -338,7 +417,7 @@ public struct InputParser: Sendable {
 
         for b in params {
             if b >= 0x30 && b <= 0x39 {
-                current = current * 10 + Int(b - 0x30)
+                guard Self.appendDigit(b, to: &current) else { return nil }
                 hasDigits = true
             } else if b == 0x3B {
                 guard hasDigits else { return nil }
@@ -397,7 +476,7 @@ public struct InputParser: Sendable {
         return .mouse(MouseEvent(button: button, action: action, x: x, y: y, modifiers: mods))
     }
 
-    private func parseTwoParams(_ params: [UInt8]) -> (Int?, Int?) {
+    private func parseTwoParams(_ params: [UInt8]) -> (Int?, Int?)? {
         guard !params.isEmpty else { return (nil, nil) }
         var p1: Int?
         var p2: Int?
@@ -423,7 +502,7 @@ public struct InputParser: Sendable {
                 }
                 inSubparam = true
             } else if !inSubparam && b >= 0x30 && b <= 0x39 {
-                current = current * 10 + Int(b - 0x30)
+                guard Self.appendDigit(b, to: &current) else { return nil }
                 hasDigits = true
             }
         }
@@ -451,9 +530,19 @@ public struct InputParser: Sendable {
         var val = 0
         for b in bytes {
             guard b >= 0x30 && b <= 0x39 else { return nil }
-            val = val * 10 + Int(b - 0x30)
+            guard Self.appendDigit(b, to: &val) else { return nil }
         }
         return val
+    }
+
+    @inline(__always)
+    private static func appendDigit(_ byte: UInt8, to value: inout Int) -> Bool {
+        let (multiplied, mulOverflow) = value.multipliedReportingOverflow(by: 10)
+        if mulOverflow { return false }
+        let (sum, addOverflow) = multiplied.addingReportingOverflow(Int(byte - 0x30))
+        if addOverflow { return false }
+        value = sum
+        return true
     }
 
     private func decodeModifiers(_ modParam: Int?) -> TerminalModifiers {
