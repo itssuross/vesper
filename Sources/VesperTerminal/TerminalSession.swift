@@ -264,8 +264,9 @@ public final class TerminalSession: Sendable {
 
             var raw = orig
             cfmakeraw(&raw)
-            // Darwin <sys/termios.h>: VMIN = 16, VTIME = 17 (non-blocking DispatchSource reads).
-            raw.c_cc.16 = 0
+            // Darwin <sys/termios.h>: VMIN = 16, VTIME = 17.
+            // With O_NONBLOCK, VMIN = 1 returns EAGAIN when drained and 0 only on true EOF/hangup.
+            raw.c_cc.16 = 1
             raw.c_cc.17 = 0
 
             guard tcsetattr(inputFD, TCSAFLUSH, &raw) == 0 else {
