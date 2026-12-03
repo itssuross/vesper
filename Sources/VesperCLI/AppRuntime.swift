@@ -404,10 +404,10 @@ public enum AppRuntime {
                 guard ExplorerState.normalizePath(path) == state.currentPath else {
                     continue
                 }
-                await executor.invalidatePreview(path: path)
-                if let selected = state.selectedEntry {
-                    await executor.invalidatePreview(path: selected.fullPath)
-                }
+                await executor.invalidatePreviewsForDirectoryChange(
+                    path: path,
+                    selectedEntry: state.selectedEntry
+                )
                 await dispatch(.refresh)
             }
 
