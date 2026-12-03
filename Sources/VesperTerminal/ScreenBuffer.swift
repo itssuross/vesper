@@ -92,14 +92,17 @@ public struct ScreenBuffer: ~Copyable {
         for ch in text {
             let w = DisplayWidth.cellWidth(of: ch)
             if w == 0 { continue }
-            if cursorX + w > limit { break }
 
             let cell = Cell.make(ch, width: UInt8(w), attrs: attrs, fg: fg, bg: bg)
+            let actualWidth = Int(cell.width)
+            if actualWidth == 0 { continue }
+            if cursorX + actualWidth > limit { break }
+
             setCell(x: cursorX, y: y, cell)
-            if w == 2 {
+            if actualWidth == 2 {
                 setCell(x: cursorX + 1, y: y, Cell.continuation(bg: bg))
             }
-            cursorX += w
+            cursorX += actualWidth
         }
 
         return cursorX - x
