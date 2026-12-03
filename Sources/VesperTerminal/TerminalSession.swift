@@ -113,6 +113,87 @@ public final class TerminalSession: Sendable {
         }
     }
 
+    private final class SignalController: @unchecked Sendable {
+        private struct TSTPRegistration {
+            let source: any DispatchSourceSignal
+            let cancelled: DispatchGroup
+        }
+
+        private struct State {
+            var isTerminated: Bool = false
+            var tstp: TSTPRegistration?
+        }
+
+        private let queue: DispatchQueue
+        private let continuation: AsyncStream<TerminalSignal>.Continuation
+        private let fixedSources: [any DispatchSourceProtocol]
+        private let state = Mutex<State>(State())
+
+        init(
+            queue: DispatchQueue,
+            continuation: AsyncStream<TerminalSignal>.Continuation,
+            fixedSources: [any DispatchSourceProtocol]
+        ) {
+            self.queue = queue
+            self.continuation = continuation
+            self.fixedSources = fixedSources
+            attachTSTP()
+        }
+
+        func attachTSTP() {
+            state.withLock { s in
+                guard !s.isTerminated, s.tstp == nil else { return }
+                s.tstp = Self.makeTSTPRegistration(queue: queue, continuation: continuation)
+            }
+        }
+
+        // Unregisters EVFILT_SIGNAL(SIGTSTP) from kqueue before raise(SIGTSTP) so self-suspend
+        // cannot queue a stale .suspend event that immediately re-suspends after SIGCONT.
+        func detachTSTP() {
+            let reg: TSTPRegistration? = state.withLock { s in
+                let current = s.tstp
+                s.tstp = nil
+                return current
+            }
+            guard let reg else { return }
+            reg.source.cancel()
+            reg.cancelled.wait()
+        }
+
+        func terminate() {
+            let tstpReg: TSTPRegistration? = state.withLock { s in
+                guard !s.isTerminated else { return nil }
+                s.isTerminated = true
+                let current = s.tstp
+                s.tstp = nil
+                return current
+            }
+            for source in fixedSources {
+                source.cancel()
+            }
+            tstpReg?.source.cancel()
+        }
+
+        private static func makeTSTPRegistration(
+            queue: DispatchQueue,
+            continuation: AsyncStream<TerminalSignal>.Continuation
+        ) -> TSTPRegistration {
+            let cancelled = DispatchGroup()
+            cancelled.enter()
+            let source = DispatchSource.makeSignalSource(signal: SIGTSTP, queue: queue)
+            source.setEventHandler {
+                continuation.yield(.suspend)
+            }
+            source.setCancelHandler {
+                cancelled.leave()
+            }
+            source.resume()
+            return TSTPRegistration(source: source, cancelled: cancelled)
+        }
+    }
+
+    private static let signalControllers = Mutex<[ObjectIdentifier: SignalController]>([:])
+
     // Async-signal-safe crash teardown state; guarded by lock-free acquire/release on crashActive.
     private static let crashActive = Atomic<Bool>(false)
     private nonisolated(unsafe) static var crashSavedTermios = termios()
@@ -247,13 +328,25 @@ public final class TerminalSession: Sendable {
     }
 
     public func suspend() {
-        restore()
+        guard restoreIfActive() else { return }
+
+        let controllers = Self.signalControllers.withLock { Array($0.values) }
+        for controller in controllers {
+            controller.detachTSTP()
+        }
+
         _ = Darwin.signal(SIGTSTP, SIG_DFL)
         _ = Darwin.raise(SIGTSTP)
     }
 
     public func resume() throws(TerminalSessionError) {
         _ = Darwin.signal(SIGTSTP, SIG_IGN)
+
+        let controllers = Self.signalControllers.withLock { Array($0.values) }
+        for controller in controllers {
+            controller.attachTSTP()
+        }
+
         try enter()
     }
 
@@ -331,24 +424,26 @@ public final class TerminalSession: Sendable {
                 continuation.yield(.terminate)
             }
 
-            let sigtstp = DispatchSource.makeSignalSource(signal: SIGTSTP, queue: queue)
-            sigtstp.setEventHandler {
-                continuation.yield(.suspend)
-            }
-
             let sigcont = DispatchSource.makeSignalSource(signal: SIGCONT, queue: queue)
             sigcont.setEventHandler {
                 continuation.yield(.resume)
             }
 
-            let sources: [any DispatchSourceProtocol] = [winch, sigint, sigterm, sigtstp, sigcont]
-            let group = SourceGroup(sources)
+            let fixedSources: [any DispatchSourceProtocol] = [winch, sigint, sigterm, sigcont]
+            let controller = SignalController(
+                queue: queue,
+                continuation: continuation,
+                fixedSources: fixedSources
+            )
+            let controllerID = ObjectIdentifier(controller)
+            Self.signalControllers.withLock { $0[controllerID] = controller }
 
             continuation.onTermination = { @Sendable _ in
-                group.cancelAll()
+                Self.signalControllers.withLock { _ = $0.removeValue(forKey: controllerID) }
+                controller.terminate()
             }
 
-            for source in sources {
+            for source in fixedSources {
                 source.resume()
             }
         }
