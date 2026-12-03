@@ -1,0 +1,261 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+import VesperCore
+import VesperPreview
+
+final class PreviewCacheAndPipelineTests: XCTestCase {
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vesper-pipeline-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    func testCacheHitMissAndStatKeyInvalidation() {
+        let cache = PreviewCache(maxEntries: 8, maxBytes: 1024 * 1024)
+        let keyV1 = PreviewCacheKey(
+            path: "/tmp/file.txt",
+            size: 100,
+            modifiedSeconds: 1_700_000_000,
+            modifiedNanoseconds: 0,
+            maxPixelWidth: 0,
+            maxPixelHeight: 0,
+            allowGraphics: true
+        )
+        let resultV1 = PreviewResult(path: keyV1.path, kind: .text, content: .text(lines: ["v1"], truncated: false))
+
+        XCTAssertNil(cache.get(keyV1))
+        cache.insert(resultV1, for: keyV1)
+        XCTAssertEqual(cache.get(keyV1), resultV1)
+
+        let keyModifiedTime = PreviewCacheKey(
+            path: keyV1.path,
+            size: 100,
+            modifiedSeconds: 1_700_000_001,
+            modifiedNanoseconds: 0,
+            maxPixelWidth: 0,
+            maxPixelHeight: 0,
+            allowGraphics: true
+        )
+        XCTAssertNil(cache.get(keyModifiedTime))
+
+        let keyModifiedSize = PreviewCacheKey(
+            path: keyV1.path,
+            size: 101,
+            modifiedSeconds: 1_700_000_000,
+            modifiedNanoseconds: 0,
+            maxPixelWidth: 0,
+            maxPixelHeight: 0,
+            allowGraphics: true
+        )
+        XCTAssertNil(cache.get(keyModifiedSize))
+    }
+
+    func testCacheLRUCountEvictionRespectsRecency() {
+        let cache = PreviewCache(maxEntries: 2, maxBytes: 1024 * 1024)
+        let keyA = makeKey(path: "/tmp/a.txt")
+        let keyB = makeKey(path: "/tmp/b.txt")
+        let keyC = makeKey(path: "/tmp/c.txt")
+
+        let resA = PreviewResult(path: keyA.path, kind: .text, content: .text(lines: ["a"], truncated: false))
+        let resB = PreviewResult(path: keyB.path, kind: .text, content: .text(lines: ["b"], truncated: false))
+        let resC = PreviewResult(path: keyC.path, kind: .text, content: .text(lines: ["c"], truncated: false))
+
+        cache.insert(resA, for: keyA)
+        cache.insert(resB, for: keyB)
+        XCTAssertEqual(cache.get(keyA), resA)
+
+        cache.insert(resC, for: keyC)
+        XCTAssertEqual(cache.stats.count, 2)
+        XCTAssertEqual(cache.get(keyA), resA)
+        XCTAssertNil(cache.get(keyB))
+        XCTAssertEqual(cache.get(keyC), resC)
+    }
+
+    func testCacheByteBudgetEvictionAndInvalidatePath() {
+        let cache = PreviewCache(maxEntries: 10, maxBytes: 1200)
+        let payload = [UInt8](repeating: 0xAA, count: 500)
+        let meta = PreviewMetadata(typeIdentifier: "public.png", typeDescription: "PNG", byteSize: 500, permissions: 0o644)
+        let image = PreviewImage(pngBytes: payload, pixelWidth: 10, pixelHeight: 10)
+
+        let key1 = makeKey(path: "/tmp/one.png", width: 100, height: 100)
+        let key2 = makeKey(path: "/tmp/two.png", width: 100, height: 100)
+        let key3 = makeKey(path: "/tmp/one.png", width: 200, height: 200)
+
+        cache.insert(PreviewResult(path: key1.path, kind: .image, content: .image(image, metadata: meta)), for: key1)
+        XCTAssertEqual(cache.stats.count, 1)
+        XCTAssertLessThanOrEqual(cache.stats.bytes, 1200)
+
+        cache.insert(PreviewResult(path: key2.path, kind: .image, content: .image(image, metadata: meta)), for: key2)
+        XCTAssertLessThanOrEqual(cache.stats.bytes, 1200)
+        XCTAssertNil(cache.get(key1))
+        XCTAssertNotNil(cache.get(key2))
+
+        cache.removeAll()
+        XCTAssertEqual(cache.stats.count, 0)
+        XCTAssertEqual(cache.stats.bytes, 0)
+
+        let smallCache = PreviewCache(maxEntries: 10, maxBytes: 1024 * 1024)
+        let textRes = PreviewResult(path: key1.path, kind: .text, content: .text(lines: ["ok"], truncated: false))
+        let otherRes = PreviewResult(path: key2.path, kind: .text, content: .text(lines: ["keep"], truncated: false))
+        smallCache.insert(textRes, for: key1)
+        smallCache.insert(textRes, for: key3)
+        smallCache.insert(otherRes, for: key2)
+
+        smallCache.invalidate(path: key1.path)
+        XCTAssertNil(smallCache.get(key1))
+        XCTAssertNil(smallCache.get(key3))
+        XCTAssertEqual(smallCache.get(key2), otherRes)
+    }
+
+    func testPipelineRoutesDirectoryTextBinaryImageSpecialAndMissing() async throws {
+        let pipeline = PreviewPipeline()
+
+        let subDir = tempDir.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try Data("b".utf8).write(to: subDir.appendingPathComponent("zeta.txt"))
+        try Data("a".utf8).write(to: subDir.appendingPathComponent("alpha.txt"))
+        try Data("h".utf8).write(to: subDir.appendingPathComponent(".hidden"))
+
+        let dirEntry = FileEntry(name: "folder", fullPath: subDir.path, kind: .directory)
+        let dirResult = await pipeline.load(PreviewRequest(entry: dirEntry))
+        XCTAssertEqual(dirResult.kind, .directory)
+        guard case .directory(let entries, let totalCount) = dirResult.content else {
+            return XCTFail("Expected directory preview")
+        }
+        XCTAssertEqual(totalCount, 2)
+        XCTAssertEqual(entries.map(\.name), ["alpha.txt", "zeta.txt"])
+
+        let textURL = tempDir.appendingPathComponent("notes.txt")
+        try Data("hello\nworld\n".utf8).write(to: textURL)
+        let textEntry = FileEntry(name: "notes.txt", fullPath: textURL.path, kind: .file, size: 12, modifiedSeconds: 10)
+        let textResult = await pipeline.load(PreviewRequest(entry: textEntry))
+        XCTAssertEqual(textResult.kind, .text)
+        XCTAssertEqual(textResult.content, .text(lines: ["hello", "world"], truncated: false))
+
+        let binURL = tempDir.appendingPathComponent("data.dat")
+        try Data([0x00, 0x01, 0x41, 0x42]).write(to: binURL)
+        let binEntry = FileEntry(name: "data.dat", fullPath: binURL.path, kind: .file, size: 4, modifiedSeconds: 10)
+        let binResult = await pipeline.load(PreviewRequest(entry: binEntry))
+        XCTAssertEqual(binResult.kind, .binary)
+        guard case .hex(let hexLines, let totalBytes, let truncated) = binResult.content else {
+            return XCTFail("Expected hex preview")
+        }
+        XCTAssertEqual(totalBytes, 4)
+        XCTAssertFalse(truncated)
+        XCTAssertEqual(hexLines.count, 1)
+
+        let zipEntry = FileEntry(
+            name: "bundle.zip",
+            fullPath: tempDir.appendingPathComponent("bundle.zip").path,
+            kind: .file,
+            size: 512,
+            modifiedSeconds: 10
+        )
+        let zipResult = await pipeline.load(PreviewRequest(entry: zipEntry))
+        XCTAssertEqual(zipResult.kind, .archive)
+        guard case .metadataOnly = zipResult.content else {
+            return XCTFail("Expected metadataOnly for archive")
+        }
+
+        let pngURL = tempDir.appendingPathComponent("pic.png")
+        try createTestPNG(at: pngURL, width: 64, height: 64)
+        let pngEntry = FileEntry(name: "pic.png", fullPath: pngURL.path, kind: .file, size: 256, modifiedSeconds: 10)
+
+        let graphicsResult = await pipeline.load(
+            PreviewRequest(entry: pngEntry, maxPixelWidth: 48, maxPixelHeight: 48, allowGraphics: true)
+        )
+        XCTAssertEqual(graphicsResult.kind, .image)
+        guard case .image(let previewImage, let metadata) = graphicsResult.content else {
+            return XCTFail("Expected image preview")
+        }
+        XCTAssertEqual(Array(previewImage.pngBytes.prefix(8)), Self.pngSignature)
+        XCTAssertLessThanOrEqual(previewImage.pixelWidth, 48)
+        XCTAssertEqual(metadata.typeIdentifier, UTType.png.identifier)
+
+        let noGraphicsResult = await pipeline.load(
+            PreviewRequest(entry: pngEntry, maxPixelWidth: 48, maxPixelHeight: 48, allowGraphics: false)
+        )
+        XCTAssertEqual(noGraphicsResult.kind, .image)
+        guard case .metadataOnly(let metaOnly) = noGraphicsResult.content else {
+            return XCTFail("Expected metadataOnly when allowGraphics is false")
+        }
+        XCTAssertEqual(metaOnly.typeIdentifier, UTType.png.identifier)
+
+        let fifoEntry = FileEntry(name: "fake.fifo", fullPath: tempDir.appendingPathComponent("fake.fifo").path, kind: .fifo)
+        let fifoResult = await pipeline.load(PreviewRequest(entry: fifoEntry))
+        XCTAssertEqual(fifoResult.kind, .binary)
+        guard case .metadataOnly(let fifoMeta) = fifoResult.content else {
+            return XCTFail("Expected metadataOnly for FIFO")
+        }
+        XCTAssertEqual(fifoMeta.typeIdentifier, "public.fifo")
+
+        let missingEntry = FileEntry(
+            name: "missing.txt",
+            fullPath: tempDir.appendingPathComponent("missing.txt").path,
+            kind: .file
+        )
+        let missingResult = await pipeline.load(PreviewRequest(entry: missingEntry))
+        guard case .error(let message) = missingResult.content else {
+            return XCTFail("Expected error for missing file")
+        }
+        XCTAssertFalse(message.isEmpty)
+    }
+
+    private func makeKey(path: String, width: Int = 0, height: Int = 0) -> PreviewCacheKey {
+        PreviewCacheKey(
+            path: path,
+            size: 10,
+            modifiedSeconds: 1_700_000_000,
+            modifiedNanoseconds: 0,
+            maxPixelWidth: width,
+            maxPixelHeight: height,
+            allowGraphics: true
+        )
+    }
+
+    private func createTestPNG(at url: URL, width: Int, height: Int) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ThumbnailError.encodingFailed
+        }
+        context.setFillColor(red: 0.8, green: 0.25, blue: 0.2, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        guard let cgImage = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                  url as CFURL,
+                  UTType.png.identifier as CFString,
+                  1,
+                  nil
+              )
+        else {
+            throw ThumbnailError.encodingFailed
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw ThumbnailError.encodingFailed
+        }
+    }
+}
