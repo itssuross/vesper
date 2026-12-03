@@ -16,6 +16,87 @@ public final class TerminalSession: Sendable {
     private struct SessionState {
         var isActive: Bool = false
         var originalTermios: termios? = nil
+        var originalInputFlags: Int32? = nil
+    }
+
+    private final class InputStreamGuard: Sendable {
+        private struct State {
+            var terminated: Bool = false
+            var restoredFlags: Bool = false
+        }
+
+        enum ReadStep {
+            case bytes([UInt8])
+            case drained
+            case retry
+            case eof
+            case stopped
+        }
+
+        private let fd: Int32
+        private let addedNonBlock: Bool
+        private let state = Mutex<State>(State())
+
+        init(fd: Int32, addedNonBlock: Bool) {
+            self.fd = fd
+            self.addedNonBlock = addedNonBlock
+        }
+
+        func readChunk(into buf: inout [UInt8]) -> ReadStep {
+            state.withLock { s in
+                guard !s.terminated else { return .stopped }
+
+                // Guard against blocking if O_NONBLOCK was cleared transiently before resume.
+                let currentFlags = fcntl(fd, F_GETFL)
+                if currentFlags >= 0 && (currentFlags & O_NONBLOCK) == 0 {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let ready = poll(&pfd, 1, 0)
+                    if ready < 0 {
+                        if Darwin.errno == EINTR { return .retry }
+                        s.terminated = true
+                        return .eof
+                    }
+                    if ready == 0 {
+                        return .drained
+                    }
+                    if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                        s.terminated = true
+                        return .eof
+                    }
+                }
+
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    return .bytes(Array(buf[0..<n]))
+                } else if n == 0 {
+                    s.terminated = true
+                    return .eof
+                } else {
+                    let err = Darwin.errno
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        return .drained
+                    }
+                    if err == EINTR {
+                        return .retry
+                    }
+                    s.terminated = true
+                    return .eof
+                }
+            }
+        }
+
+        func terminateAndRestoreFlags() {
+            state.withLock { s in
+                s.terminated = true
+                if addedNonBlock && !s.restoredFlags {
+                    s.restoredFlags = true
+                    let currentFlags = fcntl(fd, F_GETFL)
+                    if currentFlags >= 0 {
+                        _ = fcntl(fd, F_SETFL, currentFlags & ~O_NONBLOCK)
+                    }
+                }
+            }
+        }
     }
 
     private final class SourceGroup: @unchecked Sendable {
@@ -35,6 +116,7 @@ public final class TerminalSession: Sendable {
     // Async-signal-safe crash teardown state; guarded by lock-free acquire/release on crashActive.
     private static let crashActive = Atomic<Bool>(false)
     private nonisolated(unsafe) static var crashSavedTermios = termios()
+    private nonisolated(unsafe) static var crashSavedInputFlags: Int32 = -1
     private nonisolated(unsafe) static var crashInputFD: Int32 = -1
     private nonisolated(unsafe) static var crashOutputFD: Int32 = -1
     private nonisolated(unsafe) static var crashKittyGraphics: Bool = false
@@ -109,7 +191,18 @@ public final class TerminalSession: Sendable {
                 throw TerminalSessionError(errno: Darwin.errno, operation: "tcsetattr")
             }
 
+            let origFlags = fcntl(inputFD, F_GETFL)
+            if origFlags >= 0 && (origFlags & O_NONBLOCK) == 0 {
+                guard fcntl(inputFD, F_SETFL, origFlags | O_NONBLOCK) == 0 else {
+                    let err = Darwin.errno
+                    var rollback = orig
+                    _ = tcsetattr(inputFD, TCSAFLUSH, &rollback)
+                    throw TerminalSessionError(errno: err, operation: "fcntl")
+                }
+            }
+
             Self.crashSavedTermios = orig
+            Self.crashSavedInputFlags = origFlags
             Self.crashInputFD = inputFD
             Self.crashOutputFD = outputFD
             Self.crashKittyGraphics = capabilities.kittyGraphics
@@ -117,6 +210,7 @@ public final class TerminalSession: Sendable {
             Self.crashActive.store(true, ordering: .releasing)
 
             s.originalTermios = orig
+            s.originalInputFlags = origFlags >= 0 ? origFlags : nil
             s.isActive = true
 
             let enableBytes = Self.enableSequence(for: capabilities)
@@ -125,11 +219,17 @@ public final class TerminalSession: Sendable {
     }
 
     public func restore() {
+        _ = restoreIfActive()
+    }
+
+    private func restoreIfActive() -> Bool {
         state.withLock { s in
-            guard s.isActive else { return }
+            guard s.isActive else { return false }
             s.isActive = false
             let savedOrig = s.originalTermios
+            let savedFlags = s.originalInputFlags
             s.originalTermios = nil
+            s.originalInputFlags = nil
 
             Self.crashActive.store(false, ordering: .releasing)
 
@@ -139,6 +239,10 @@ public final class TerminalSession: Sendable {
             if var orig = savedOrig {
                 _ = tcsetattr(inputFD, TCSAFLUSH, &orig)
             }
+            if let origFlags = savedFlags {
+                _ = fcntl(inputFD, F_SETFL, origFlags)
+            }
+            return true
         }
     }
 
@@ -163,11 +267,13 @@ public final class TerminalSession: Sendable {
 
     public static func makeInputStream(fd: Int32 = STDIN_FILENO) -> AsyncStream<[UInt8]> {
         AsyncStream(bufferingPolicy: .unbounded) { continuation in
-            let flags = fcntl(fd, F_GETFL)
-            if flags >= 0 {
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            let initialFlags = fcntl(fd, F_GETFL)
+            let addedNonBlock = initialFlags >= 0 && (initialFlags & O_NONBLOCK) == 0
+            if addedNonBlock {
+                _ = fcntl(fd, F_SETFL, initialFlags | O_NONBLOCK)
             }
 
+            let streamGuard = InputStreamGuard(fd: fd, addedNonBlock: addedNonBlock)
             let queue = DispatchQueue(label: "vesper.terminal.stdin", qos: .userInteractive)
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             let group = SourceGroup([source])
@@ -175,29 +281,23 @@ public final class TerminalSession: Sendable {
             source.setEventHandler {
                 var buf = [UInt8](repeating: 0, count: 4096)
                 while true {
-                    let n = Darwin.read(fd, &buf, buf.count)
-                    if n > 0 {
-                        continuation.yield(Array(buf[0..<n]))
-                    } else if n == 0 {
+                    switch streamGuard.readChunk(into: &buf) {
+                    case .bytes(let chunk):
+                        continuation.yield(chunk)
+                    case .drained, .stopped:
+                        return
+                    case .retry:
+                        continue
+                    case .eof:
                         continuation.finish()
                         source.cancel()
-                        break
-                    } else {
-                        let err = Darwin.errno
-                        if err == EAGAIN || err == EWOULDBLOCK {
-                            break
-                        }
-                        if err == EINTR {
-                            continue
-                        }
-                        continuation.finish()
-                        source.cancel()
-                        break
+                        return
                     }
                 }
             }
 
             continuation.onTermination = { @Sendable _ in
+                streamGuard.terminateAndRestoreFlags()
                 group.cancelAll()
             }
 
@@ -265,12 +365,13 @@ public final class TerminalSession: Sendable {
         _ = sigaction(SIGILL, &action, nil)
     }
 
-    // SAFETY: Uses only lock-free Atomic, StaticString pointers, Darwin.write, and tcsetattr.
+    // SAFETY: Uses only lock-free Atomic, StaticString pointers, Darwin.write, tcsetattr, and fcntl.
     public static func emergencyRestoreFromSignal() {
         guard crashActive.exchange(false, ordering: .acquiring) else { return }
 
         let outFD = crashOutputFD
         let inFD = crashInputFD
+        let savedFlags = crashSavedInputFlags
 
         if outFD >= 0 {
             let seq = staticTeardownSequence(
@@ -283,6 +384,9 @@ public final class TerminalSession: Sendable {
         if inFD >= 0 {
             var saved = crashSavedTermios
             _ = tcsetattr(inFD, TCSANOW, &saved)
+            if savedFlags >= 0 {
+                _ = fcntl(inFD, F_SETFL, savedFlags)
+            }
         }
     }
 
