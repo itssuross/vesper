@@ -121,4 +121,42 @@ final class ScreenBufferTests: XCTestCase {
         XCTAssertFalse(resizedDiff.isEmpty)
         XCTAssertTrue(screen.renderDiff(capabilities: .ghostty).isEmpty)
     }
+
+    func testOverflowZWJClusterLeavesNoOrphanedContinuationOrStaleCells() {
+        var screen = ScreenBuffer(cols: 5, rows: 1)
+        screen.writeString(x: 0, y: 0, maxWidth: 5, text: "ZZZZZ")
+        _ = screen.renderDiff(capabilities: .ghostty)
+
+        screen.clear()
+        let written = screen.writeString(x: 0, y: 0, maxWidth: 5, text: "👨‍👩‍👧‍👦A")
+        XCTAssertEqual(written, 2)
+
+        let first = screen.cell(x: 0, y: 0)
+        XCTAssertEqual(first?.width, 1)
+        XCTAssertEqual(first?.utf8Len, 3)
+        XCTAssertEqual(first?.utf8[0], 0xEF)
+        XCTAssertEqual(first?.utf8[1], 0xBF)
+        XCTAssertEqual(first?.utf8[2], 0xBD)
+        XCTAssertEqual(screen.cell(x: 1, y: 0), Cell.make("A"))
+        XCTAssertEqual(screen.cell(x: 2, y: 0), Cell.blank())
+
+        for x in 0..<screen.cols {
+            let cell = screen.cell(x: x, y: 0)
+            if cell?.width == 0 {
+                XCTAssertTrue(x > 0 && screen.cell(x: x - 1, y: 0)?.width == 2, "Orphaned continuation cell at x=\(x)")
+            }
+        }
+
+        let diff = String(decoding: screen.renderDiff(capabilities: .ghostty), as: UTF8.self)
+        XCTAssertEqual(diff, "\u{1B}[?2026h\u{1B}[1;1H\u{FFFD}A   \u{1B}[?2026l")
+        XCTAssertFalse(diff.contains("Z"))
+
+        // Inline <=16-byte ZWJ emoji still renders as a 2-column glyph with a valid continuation cell.
+        screen.clear()
+        let inlineWritten = screen.writeString(x: 0, y: 0, maxWidth: 5, text: "👨‍💻A")
+        XCTAssertEqual(inlineWritten, 3)
+        XCTAssertEqual(screen.cell(x: 0, y: 0)?.width, 2)
+        XCTAssertEqual(screen.cell(x: 1, y: 0)?.width, 0)
+        XCTAssertEqual(screen.cell(x: 2, y: 0), Cell.make("A"))
+    }
 }
