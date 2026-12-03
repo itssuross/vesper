@@ -30,7 +30,7 @@ final class KittyGraphicsTests: XCTestCase {
             decoding: KittyGraphics.encodePNG(exactOne, imageID: 7, cols: 40, rows: 20),
             as: UTF8.self
         )
-        XCTAssertTrue(singleOut.hasPrefix("\u{1B}_Ga=T,f=100,i=7,c=40,r=20,q=2,m=0;"))
+        XCTAssertTrue(singleOut.hasPrefix("\u{1B}_Ga=T,f=100,i=7,c=40,r=20,C=1,q=2,m=0;"))
         XCTAssertTrue(singleOut.hasSuffix("\u{1B}\\"))
         XCTAssertFalse(singleOut.contains("\u{1B}_Gm="))
 
@@ -43,7 +43,7 @@ final class KittyGraphicsTests: XCTestCase {
         let chunks = splitAPCChunks(multiOut)
         XCTAssertEqual(chunks.count, 3)
 
-        XCTAssertEqual(chunks[0].header, "a=T,f=100,i=99,c=50,r=25,q=2,m=1")
+        XCTAssertEqual(chunks[0].header, "a=T,f=100,i=99,c=50,r=25,C=1,q=2,m=1")
         XCTAssertEqual(chunks[0].payload.count, 4096)
 
         XCTAssertEqual(chunks[1].header, "m=1")
@@ -73,7 +73,7 @@ final class KittyGraphicsTests: XCTestCase {
         )
         let chunks = splitAPCChunks(out)
         XCTAssertEqual(chunks.count, 2)
-        XCTAssertEqual(chunks[0].header, "a=T,f=32,s=32,v=32,i=12,c=16,r=8,q=2,m=1")
+        XCTAssertEqual(chunks[0].header, "a=T,f=32,s=32,v=32,i=12,c=16,r=8,C=1,q=2,m=1")
         XCTAssertEqual(chunks[0].payload.count, 4096)
         XCTAssertEqual(chunks[1].header, "m=0")
         XCTAssertEqual(chunks[1].payload.count, 1368)
@@ -110,6 +110,102 @@ final class KittyGraphicsTests: XCTestCase {
         let unavailable = KittyGraphics.targetPixelSize(paneCols: 45, paneRows: 30, terminalSize: noPixels)
         XCTAssertEqual(unavailable.width, 0)
         XCTAssertEqual(unavailable.height, 0)
+    }
+
+    func testFittedCellSizePreservesAspectRatioAndHandlesFallback() {
+        let size = TerminalSize(rows: 40, cols: 120, xPixel: 1200, yPixel: 800)
+
+        // 16:9 landscape (400x225 px) in 50x30 pane (500x600 px) -> 50x14 cells.
+        let wide = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 400,
+            imagePixelHeight: 225,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: size
+        )
+        XCTAssertEqual(wide.cols, 50)
+        XCTAssertEqual(wide.rows, 14)
+        let wideRenderedAspect = (Double(wide.cols) * size.cellWidthPx) / (Double(wide.rows) * size.cellHeightPx)
+        XCTAssertEqual(wideRenderedAspect, 400.0 / 225.0, accuracy: 0.05)
+
+        // 1:2 portrait (200x400 px) in 50x30 pane -> 30x30 cells.
+        let tall = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 200,
+            imagePixelHeight: 400,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: size
+        )
+        XCTAssertEqual(tall.cols, 30)
+        XCTAssertEqual(tall.rows, 30)
+        let tallRenderedAspect = (Double(tall.cols) * size.cellWidthPx) / (Double(tall.rows) * size.cellHeightPx)
+        XCTAssertEqual(tallRenderedAspect, 200.0 / 400.0, accuracy: 0.01)
+
+        // 1:1 square (300x300 px) in 50x30 pane -> 50x25 cells.
+        let square = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 300,
+            imagePixelHeight: 300,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: size
+        )
+        XCTAssertEqual(square.cols, 50)
+        XCTAssertEqual(square.rows, 25)
+        let squareRenderedAspect = (Double(square.cols) * size.cellWidthPx) / (Double(square.rows) * size.cellHeightPx)
+        XCTAssertEqual(squareRenderedAspect, 1.0, accuracy: 0.01)
+
+        // Fallback when terminal cell pixel dimensions are unavailable (defaults to 1:2 cell ratio).
+        let noPixels = TerminalSize(rows: 40, cols: 120, xPixel: 0, yPixel: 0)
+        let fallbackWide = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 400,
+            imagePixelHeight: 225,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: noPixels
+        )
+        XCTAssertEqual(fallbackWide.cols, 50)
+        XCTAssertEqual(fallbackWide.rows, 14)
+
+        let fallbackTall = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 200,
+            imagePixelHeight: 400,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: noPixels
+        )
+        XCTAssertEqual(fallbackTall.cols, 30)
+        XCTAssertEqual(fallbackTall.rows, 30)
+
+        let fallbackSquare = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 300,
+            imagePixelHeight: 300,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: noPixels
+        )
+        XCTAssertEqual(fallbackSquare.cols, 50)
+        XCTAssertEqual(fallbackSquare.rows, 25)
+
+        // Extreme aspect ratios clamp cleanly to >= 1 and within pane bounds.
+        let ultraWide = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 4000,
+            imagePixelHeight: 20,
+            paneCols: 50,
+            paneRows: 30,
+            terminalSize: size
+        )
+        XCTAssertEqual(ultraWide.cols, 50)
+        XCTAssertEqual(ultraWide.rows, 1)
+
+        let empty = KittyGraphics.fittedCellSize(
+            imagePixelWidth: 400,
+            imagePixelHeight: 225,
+            paneCols: 0,
+            paneRows: 30,
+            terminalSize: size
+        )
+        XCTAssertEqual(empty.cols, 0)
+        XCTAssertEqual(empty.rows, 0)
     }
 
     private func splitAPCChunks(_ text: String) -> [(header: String, payload: String)] {
