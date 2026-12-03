@@ -429,7 +429,7 @@ public func watchDirectoryFSEvents(
 Required import: `import Darwin`.
 
 - Query and save original terminal attributes with `tcgetattr(STDIN_FILENO, &orig)`.
-- Enter raw mode via `cfmakeraw(&raw)` followed by `tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)`. Set `raw.c_cc.16 = 1` (`VMIN`) and `raw.c_cc.17 = 0` (`VTIME`) only if doing blocking reads; for `O_NONBLOCK` + `DispatchSourceRead`, `VMIN = 0`, `VTIME = 0`.
+- Enter raw mode via `cfmakeraw(&raw)` followed by `tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)`. Always set `raw.c_cc.16 = 1` (`VMIN`) and `raw.c_cc.17 = 0` (`VTIME`) — **including** when pairing raw `termios` with `O_NONBLOCK` + `DispatchSourceRead`. On Darwin/XNU (`ttread`), `VMIN = 0, VTIME = 0` causes `read(2)` on an empty TTY to return `0` (indistinguishable from EOF) instead of `-1` with `EAGAIN`, whereas `VMIN = 1, VTIME = 0` with `O_NONBLOCK` returns `n > 0` for available bytes, `-1` / `EAGAIN` when drained, and `0` exclusively on true EOF / PTY hangup.
 - Query cell and pixel dimensions using `ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws)` where `ws` is `Darwin.winsize`:
   - `ws.ws_row`, `ws.ws_col`: character grid dimensions.
   - `ws.ws_xpixel`, `ws.ws_ypixel`: total viewport pixels (populated by Ghostty).
