@@ -1,9 +1,24 @@
 import Foundation
+import Synchronization
 import VesperCore
 import VesperFS
 import VesperPreview
 import VesperTerminal
 import VesperUI
+
+public struct DirectoryChangeMatch: Sendable, Equatable {
+    public let changedPaths: Set<String>
+    public let requiresFullInvalidation: Bool
+
+    public var isRelevant: Bool {
+        requiresFullInvalidation || !changedPaths.isEmpty
+    }
+
+    public init(changedPaths: Set<String> = [], requiresFullInvalidation: Bool = false) {
+        self.changedPaths = changedPaths
+        self.requiresFullInvalidation = requiresFullInvalidation
+    }
+}
 
 public enum RuntimeEvent: Sendable {
     case terminal(TerminalEvent)
@@ -13,11 +28,66 @@ public enum RuntimeEvent: Sendable {
     case directoryChanged(path: String)
 }
 
+private final class DirectoryChangeStore: Sendable {
+    private let state = Mutex<[String: DirectoryChangeMatch]>([:])
+
+    func merge(_ match: DirectoryChangeMatch, for path: String) {
+        state.withLock { store in
+            if let existing = store[path] {
+                var merged = existing.changedPaths
+                merged.formUnion(match.changedPaths)
+                store[path] = DirectoryChangeMatch(
+                    changedPaths: merged,
+                    requiresFullInvalidation: existing.requiresFullInvalidation || match.requiresFullInvalidation
+                )
+            } else {
+                store[path] = match
+            }
+        }
+    }
+
+    func take(for path: String) -> DirectoryChangeMatch? {
+        state.withLock { $0.removeValue(forKey: path) }
+    }
+
+    func remove(for path: String) {
+        state.withLock { _ = $0.removeValue(forKey: path) }
+    }
+
+    func removeAll() {
+        state.withLock { $0.removeAll() }
+    }
+}
+
+private final class BurstChangeAccumulator: Sendable {
+    private let state = Mutex<DirectoryChangeMatch>(DirectoryChangeMatch())
+
+    func merge(_ match: DirectoryChangeMatch) {
+        state.withLock { current in
+            var merged = current.changedPaths
+            merged.formUnion(match.changedPaths)
+            current = DirectoryChangeMatch(
+                changedPaths: merged,
+                requiresFullInvalidation: current.requiresFullInvalidation || match.requiresFullInvalidation
+            )
+        }
+    }
+
+    func take() -> DirectoryChangeMatch {
+        state.withLock { current in
+            let value = current
+            current = DirectoryChangeMatch()
+            return value
+        }
+    }
+}
+
 public actor EffectExecutor {
     private let continuation: AsyncStream<RuntimeEvent>.Continuation
     private let previewPipeline: PreviewPipeline
     private let allowGraphics: Bool
     private let watchDebounce: Duration
+    private let pendingDirectoryChanges = DirectoryChangeStore()
 
     private var directoryTask: Task<Void, Never>?
     private var parentTask: Task<Void, Never>?
@@ -125,16 +195,21 @@ public actor EffectExecutor {
 
         watcherTask?.cancel()
         watcherTask = nil
+        if let previous = watchedPath {
+            pendingDirectoryChanges.remove(for: previous)
+        }
         watchedPath = normalized
 
         let continuation = self.continuation
         let debounce = self.watchDebounce
+        let pendingDirectoryChanges = self.pendingDirectoryChanges
 
         watcherTask = Task.detached(priority: .utility) {
             await Self.runDirectoryWatchers(
                 path: normalized,
                 debounce: debounce,
-                continuation: continuation
+                continuation: continuation,
+                pendingDirectoryChanges: pendingDirectoryChanges
             )
         }
     }
@@ -143,10 +218,121 @@ public actor EffectExecutor {
         watcherTask?.cancel()
         watcherTask = nil
         watchedPath = nil
+        pendingDirectoryChanges.removeAll()
     }
 
     public func invalidatePreview(path: String) {
         previewPipeline.invalidate(path: path)
+    }
+
+    public func invalidatePreviewsForDirectoryChange(path: String, selectedEntry: FileEntry?) {
+        let normalizedPath = ExplorerState.normalizePath(path)
+        let summary = pendingDirectoryChanges.take(for: normalizedPath)
+
+        previewPipeline.invalidate(path: normalizedPath)
+        guard let summary else {
+            if let selectedEntry {
+                previewPipeline.invalidate(path: selectedEntry.fullPath)
+            }
+            return
+        }
+
+        for changedPath in summary.changedPaths where changedPath != normalizedPath {
+            previewPipeline.invalidate(path: changedPath)
+        }
+
+        if let selectedEntry,
+           Self.shouldInvalidateSelectedPreview(
+               selected: selectedEntry,
+               changedPaths: summary.changedPaths,
+               requiresFullInvalidation: summary.requiresFullInvalidation
+           ) {
+            previewPipeline.invalidate(path: selectedEntry.fullPath)
+        }
+    }
+
+    public static func filterFSEventEvents(
+        paths: [String],
+        flags: [UInt32],
+        watchedPath: String,
+        canonicalWatchedPath: String
+    ) -> DirectoryChangeMatch {
+        let normalizedWatched = ExplorerState.normalizePath(watchedPath)
+        let normalizedCanonical = ExplorerState.normalizePath(canonicalWatchedPath)
+        guard !normalizedWatched.isEmpty, !normalizedCanonical.isEmpty else {
+            return DirectoryChangeMatch()
+        }
+
+        let count = min(paths.count, flags.count)
+        var changedPaths: Set<String> = []
+        var requiresFullInvalidation = false
+
+        for index in 0..<count {
+            let eventFlags = flags[index]
+            if (eventFlags & FSEventBatch.rescanFlagsMask) != 0 {
+                requiresFullInvalidation = true
+                changedPaths.insert(normalizedWatched)
+                continue
+            }
+
+            let eventPath = ExplorerState.normalizePath(paths[index])
+            guard !eventPath.isEmpty else { continue }
+
+            if eventPath == normalizedCanonical || eventPath == normalizedWatched {
+                changedPaths.insert(normalizedWatched)
+                if normalizedCanonical != normalizedWatched {
+                    changedPaths.insert(normalizedCanonical)
+                }
+                continue
+            }
+
+            let parent = ExplorerState.parentDirectory(of: eventPath)
+            if parent == normalizedCanonical || parent == normalizedWatched {
+                changedPaths.insert(eventPath)
+                if parent == normalizedCanonical,
+                   normalizedCanonical != normalizedWatched,
+                   let name = ExplorerState.lastPathComponent(of: eventPath) {
+                    let mapped = normalizedWatched == "/" ? "/\(name)" : "\(normalizedWatched)/\(name)"
+                    changedPaths.insert(mapped)
+                }
+            }
+        }
+
+        return DirectoryChangeMatch(
+            changedPaths: changedPaths,
+            requiresFullInvalidation: requiresFullInvalidation
+        )
+    }
+
+    public static func shouldInvalidateSelectedPreview(
+        selected: FileEntry,
+        changedPaths: Set<String>,
+        requiresFullInvalidation: Bool
+    ) -> Bool {
+        if requiresFullInvalidation {
+            return true
+        }
+        guard !changedPaths.isEmpty else {
+            return false
+        }
+
+        let selectedNormalized = ExplorerState.normalizePath(selected.fullPath)
+        let selectedCanonical = DirectoryWatcher.canonicalPath(of: selectedNormalized)
+
+        for rawChanged in changedPaths {
+            let changed = ExplorerState.normalizePath(rawChanged)
+            if changed == selectedNormalized || changed == selectedCanonical {
+                return true
+            }
+            if selected.isNavigableDirectory {
+                if isStrictDescendant(child: changed, ancestor: selectedNormalized)
+                    || isStrictDescendant(child: changed, ancestor: selectedCanonical) {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     public func clearPreviewCache() {
@@ -412,13 +598,23 @@ public actor EffectExecutor {
         return child.hasPrefix(ancestor + "/")
     }
 
+    private static func isStrictDescendant(child: String, ancestor: String) -> Bool {
+        guard child != ancestor else { return false }
+        if ancestor == "/" { return child.hasPrefix("/") }
+        return child.hasPrefix(ancestor + "/")
+    }
+
     private static func runDirectoryWatchers(
         path: String,
         debounce: Duration,
-        continuation: AsyncStream<RuntimeEvent>.Continuation
+        continuation: AsyncStream<RuntimeEvent>.Continuation,
+        pendingDirectoryChanges: DirectoryChangeStore
     ) async {
-        let (triggerStream, triggerContinuation) = AsyncStream<Void>.makeStream(
-            bufferingPolicy: .bufferingNewest(1)
+        // Canonicalize because FSEvents always delivers /private/... paths on macOS.
+        let canonicalWatchedPath = DirectoryWatcher.canonicalPath(of: path)
+
+        let (triggerStream, triggerContinuation) = AsyncStream<DirectoryChangeMatch>.makeStream(
+            bufferingPolicy: .bufferingNewest(64)
         )
 
         await withTaskGroup(of: Void.self) { outer in
@@ -426,10 +622,18 @@ public actor EffectExecutor {
                 defer { triggerContinuation.finish() }
                 await withTaskGroup(of: Void.self) { watchers in
                     watchers.addTask {
-                        let fsStream = DirectoryWatcher.watchFSEvents(paths: [path], latency: 0.05)
-                        for await _ in fsStream {
+                        let fsStream = DirectoryWatcher.watchFSEvents(paths: [canonicalWatchedPath], latency: 0.05)
+                        for await batch in fsStream {
                             if Task.isCancelled { break }
-                            triggerContinuation.yield(())
+                            let match = Self.filterFSEventEvents(
+                                paths: batch.paths,
+                                flags: batch.flags,
+                                watchedPath: path,
+                                canonicalWatchedPath: canonicalWatchedPath
+                            )
+                            if match.isRelevant {
+                                triggerContinuation.yield(match)
+                            }
                         }
                     }
 
@@ -437,9 +641,15 @@ public actor EffectExecutor {
                         guard let vnodeStream = try? DirectoryWatcher.watchVnode(path: path) else {
                             return
                         }
-                        for await _ in vnodeStream {
+                        for await event in vnodeStream {
                             if Task.isCancelled { break }
-                            triggerContinuation.yield(())
+                            let requiresFull = (event == .delete || event == .rename || event == .revoke)
+                            triggerContinuation.yield(
+                                DirectoryChangeMatch(
+                                    changedPaths: [path],
+                                    requiresFullInvalidation: requiresFull
+                                )
+                            )
                         }
                     }
 
@@ -449,16 +659,21 @@ public actor EffectExecutor {
 
             outer.addTask {
                 // Coalesce bursty vnode + FSEvents notifications into a single debounced refresh signal.
+                let pendingBurst = BurstChangeAccumulator()
                 var pendingEmit: Task<Void, Never>?
                 defer { pendingEmit?.cancel() }
 
-                for await _ in triggerStream {
+                for await trigger in triggerStream {
                     if Task.isCancelled { break }
+                    pendingBurst.merge(trigger)
                     pendingEmit?.cancel()
                     pendingEmit = Task {
                         do {
                             try await Task.sleep(for: debounce)
                             guard !Task.isCancelled else { return }
+                            let snapshot = pendingBurst.take()
+                            guard snapshot.isRelevant else { return }
+                            pendingDirectoryChanges.merge(snapshot, for: path)
                             continuation.yield(.directoryChanged(path: path))
                         } catch {
                             return
