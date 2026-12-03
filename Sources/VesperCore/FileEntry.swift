@@ -23,6 +23,8 @@ public struct FileEntry: Sendable, Equatable, Hashable, Identifiable {
     public let isSymlink: Bool
     public let isPackage: Bool
     public let symlinkTarget: String?
+    public let symlinkTargetKind: EntryKind?
+    public let isBrokenSymlink: Bool
 
     public init(
         name: String,
@@ -35,7 +37,9 @@ public struct FileEntry: Sendable, Equatable, Hashable, Identifiable {
         isHidden: Bool = false,
         isSymlink: Bool = false,
         isPackage: Bool = false,
-        symlinkTarget: String? = nil
+        symlinkTarget: String? = nil,
+        symlinkTargetKind: EntryKind? = nil,
+        isBrokenSymlink: Bool = false
     ) {
         self.name = name
         self.fullPath = fullPath
@@ -48,10 +52,16 @@ public struct FileEntry: Sendable, Equatable, Hashable, Identifiable {
         self.isSymlink = isSymlink
         self.isPackage = isPackage
         self.symlinkTarget = symlinkTarget
+        self.symlinkTargetKind = symlinkTargetKind
+        self.isBrokenSymlink = isBrokenSymlink
     }
 
     public var isNavigableDirectory: Bool {
-        kind == .directory && !isPackage
+        guard !isPackage else { return false }
+        if kind == .directory {
+            return true
+        }
+        return kind == .symlink && symlinkTargetKind == .directory
     }
 
     public var fileExtension: String {
