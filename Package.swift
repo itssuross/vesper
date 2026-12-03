@@ -61,6 +61,16 @@ let package = Package(
             name: "VesperUITests",
             dependencies: ["VesperUI"]
         ),
+        .testTarget(
+            name: "VesperCLITests",
+            dependencies: [
+                "VesperCLI",
+                "VesperCore",
+                "VesperTerminal",
+                "VesperPreview",
+                "VesperUI",
+            ]
+        ),
     ]
 )
 
