@@ -266,4 +266,67 @@ final class ExplorerReducerTests: XCTestCase {
         _ = ExplorerReducer.reduce(state: &state, action: .quit)
         XCTAssertTrue(state.shouldQuit)
     }
+
+    func testEnterSelectedNavigatesIntoDirectorySymlinksAndOpensPackageOrFileSymlinks() {
+        let dirSymlink = FileEntry(
+            name: "tmp",
+            fullPath: "/tmp",
+            kind: .symlink,
+            isSymlink: true,
+            symlinkTarget: "private/tmp",
+            symlinkTargetKind: .directory
+        )
+        let appSymlink = FileEntry(
+            name: "demo-link",
+            fullPath: "/demo-link",
+            kind: .symlink,
+            isSymlink: true,
+            isPackage: true,
+            symlinkTarget: "Applications/Demo.app",
+            symlinkTargetKind: .directory
+        )
+        let fileSymlink = FileEntry(
+            name: "notes-link",
+            fullPath: "/notes-link",
+            kind: .symlink,
+            isSymlink: true,
+            symlinkTarget: "etc/hosts",
+            symlinkTargetKind: .file
+        )
+        let brokenSymlink = FileEntry(
+            name: "broken-link",
+            fullPath: "/broken-link",
+            kind: .symlink,
+            isSymlink: true,
+            symlinkTarget: "missing",
+            symlinkTargetKind: nil,
+            isBrokenSymlink: true
+        )
+
+        XCTAssertTrue(dirSymlink.isNavigableDirectory)
+        XCTAssertFalse(appSymlink.isNavigableDirectory)
+        XCTAssertFalse(fileSymlink.isNavigableDirectory)
+        XCTAssertFalse(brokenSymlink.isNavigableDirectory)
+
+        var state = loadedState(
+            path: "/",
+            entries: [dirSymlink, appSymlink, fileSymlink, brokenSymlink]
+        )
+
+        XCTAssertEqual(state.selectedEntry?.name, "tmp")
+        let enterDirLink = ExplorerReducer.reduce(state: &state, action: .enterSelected)
+        XCTAssertEqual(state.currentPath, "/tmp")
+        XCTAssertEqual(state.parentPath, "/")
+        XCTAssertEqual(enterDirLink, [.loadDirectory("/tmp"), .loadParent("/")])
+
+        var appState = loadedState(path: "/", entries: [appSymlink])
+        let enterAppLink = ExplorerReducer.reduce(state: &appState, action: .enterSelected)
+        XCTAssertEqual(appState.currentPath, "/")
+        XCTAssertEqual(enterAppLink, [.openFile("/demo-link")])
+
+        var fileState = loadedState(path: "/", entries: [fileSymlink])
+        let enterFileLink = ExplorerReducer.reduce(state: &fileState, action: .enterSelected)
+        XCTAssertEqual(fileState.currentPath, "/")
+        XCTAssertEqual(enterFileLink, [.openFile("/notes-link")])
+    }
 }
