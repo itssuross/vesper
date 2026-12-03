@@ -45,28 +45,32 @@ public enum DisplayWidth {
             }
         }
 
+        let width: Int
         if regionalIndicatorCount >= 2 {
-            return 2
-        }
-        if hasZWJ && hasEmoji {
-            return 2
-        }
-        if hasKeycap {
-            return 2
-        }
-        guard let base = baseScalar else {
+            width = 2
+        } else if hasZWJ && hasEmoji {
+            width = 2
+        } else if hasKeycap {
+            width = 2
+        } else if let base = baseScalar {
+            if hasVS16 && base.properties.isEmoji {
+                width = 2
+            } else if !hasVS15 && base.properties.isEmojiPresentation {
+                width = 2
+            } else if isEastAsianWide(base.value) {
+                width = 2
+            } else {
+                width = 1
+            }
+        } else {
             return 0
         }
-        if hasVS16 && base.properties.isEmoji {
-            return 2
+
+        // Cell stores up to 16 UTF-8 bytes inline and falls back to 1-column U+FFFD on overflow.
+        if width == 2 && character.utf8.count > Cell.maxInlineUTF8Bytes {
+            return 1
         }
-        if !hasVS15 && base.properties.isEmojiPresentation {
-            return 2
-        }
-        if isEastAsianWide(base.value) {
-            return 2
-        }
-        return 1
+        return width
     }
 
     public static func displayWidth(of text: String) -> Int {
