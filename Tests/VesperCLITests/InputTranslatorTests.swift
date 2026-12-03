@@ -170,4 +170,56 @@ final class InputTranslatorTests: XCTestCase {
             []
         )
     }
+
+    func testFilterModeRejectsPUAAndC1ControlScalars() {
+        var translator = InputTranslator()
+        let forbiddenScalars: [UInt32] = [
+            0x0080,
+            0x009B,
+            0x009F,
+            57358,
+            57441,
+            0xE000,
+            0xF8FF,
+            0xF0000,
+            0x100000,
+        ]
+
+        for value in forbiddenScalars {
+            guard let scalar = Unicode.Scalar(value) else {
+                XCTFail("Invalid test scalar \(value)")
+                continue
+            }
+            let actions = translator.translate(
+                .key(TerminalKey(code: .character(Character(scalar)))),
+                mode: .filter(query: "abc"),
+                homeDirectory: nil
+            )
+            XCTAssertEqual(actions, [], "Scalar U+\(String(value, radix: 16)) must not append in filter mode")
+        }
+
+        let mixedPaste = "ok\u{009B}\u{E00E}\u{F8FF}123"
+        XCTAssertEqual(
+            translator.translate(.paste(mixedPaste), mode: .filter(query: "x"), homeDirectory: nil),
+            [.updateFilter("xok123")]
+        )
+
+        // Shifted CSI-u symbol works in both filter mode and normal mode keymap resolution.
+        XCTAssertEqual(
+            translator.translate(
+                .key(TerminalKey(code: .character("?"), modifiers: .shift)),
+                mode: .filter(query: "foo"),
+                homeDirectory: nil
+            ),
+            [.updateFilter("foo?")]
+        )
+        XCTAssertEqual(
+            translator.translate(
+                .key(TerminalKey(code: .character("?"), modifiers: .shift)),
+                mode: .normal,
+                homeDirectory: nil
+            ),
+            [.openHelp]
+        )
+    }
 }
