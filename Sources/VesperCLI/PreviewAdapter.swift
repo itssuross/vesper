@@ -139,14 +139,44 @@ public struct KittyImageLayerState: Sendable, Equatable {
     public private(set) var renderedPlacement: PaneRect?
     public private(set) var renderedModifiedSeconds: Int64?
     public private(set) var renderedSize: Int64?
+    public private(set) var renderedPixelWidth: Int?
+    public private(set) var renderedPixelHeight: Int?
+    public private(set) var renderedCellAspectRatio: Double?
 
     private var nextImageID: UInt32 = 1
 
     public init() {}
 
+    public static func fittedPlacement(
+        for image: PreviewImage,
+        within placement: PaneRect,
+        terminalSize: TerminalSize
+    ) -> PaneRect {
+        guard !placement.isEmpty else { return placement }
+        let fitted = KittyGraphics.fittedCellSize(
+            imagePixelWidth: image.pixelWidth,
+            imagePixelHeight: image.pixelHeight,
+            paneCols: placement.width,
+            paneRows: placement.height,
+            terminalSize: terminalSize
+        )
+        guard fitted.cols > 0, fitted.rows > 0 else {
+            return PaneRect(x: placement.x, y: placement.y, width: 0, height: 0)
+        }
+        let offsetX = (placement.width - fitted.cols) / 2
+        let offsetY = (placement.height - fitted.rows) / 2
+        return PaneRect(
+            x: placement.x + offsetX,
+            y: placement.y + offsetY,
+            width: fitted.cols,
+            height: fitted.rows
+        )
+    }
+
     public mutating func update(
         candidate: ActiveImagePayload?,
         placement: PaneRect?,
+        terminalSize: TerminalSize = TerminalSize(rows: 0, cols: 0),
         graphicsEnabled: Bool
     ) -> [UInt8] {
         guard graphicsEnabled,
@@ -157,11 +187,24 @@ public struct KittyImageLayerState: Sendable, Equatable {
             return clearSequence()
         }
 
+        let fitted = Self.fittedPlacement(
+            for: candidate.image,
+            within: placement,
+            terminalSize: terminalSize
+        )
+        guard !fitted.isEmpty else {
+            return clearSequence()
+        }
+        let cellAspectRatio = Self.effectiveCellAspectRatio(for: terminalSize)
+
         if activeImageID != nil,
            renderedPath == candidate.path,
-           renderedPlacement == placement,
+           renderedPlacement == fitted,
            renderedModifiedSeconds == candidate.modifiedSeconds,
-           renderedSize == candidate.size {
+           renderedSize == candidate.size,
+           renderedPixelWidth == candidate.image.pixelWidth,
+           renderedPixelHeight == candidate.image.pixelHeight,
+           renderedCellAspectRatio == cellAspectRatio {
             return []
         }
 
@@ -170,23 +213,26 @@ public struct KittyImageLayerState: Sendable, Equatable {
             out.append(contentsOf: KittyGraphics.deleteAllImages())
         }
 
-        // Move cursor to 1-based (row, col) top-left of the image rect before transmitting Kitty APC.
-        out.append(contentsOf: "\u{1B}[\(placement.y + 1);\(placement.x + 1)H".utf8)
+        // Move cursor to 1-based (row, col) top-left of the fitted rect before transmitting Kitty APC.
+        out.append(contentsOf: "\u{1B}[\(fitted.y + 1);\(fitted.x + 1)H".utf8)
 
         let imageID = allocateImageID()
         let encoded = KittyGraphics.encodePNG(
             candidate.image.pngBytes,
             imageID: imageID,
-            cols: placement.width,
-            rows: placement.height
+            cols: fitted.width,
+            rows: fitted.height
         )
         out.append(contentsOf: encoded)
 
         activeImageID = imageID
         renderedPath = candidate.path
-        renderedPlacement = placement
+        renderedPlacement = fitted
         renderedModifiedSeconds = candidate.modifiedSeconds
         renderedSize = candidate.size
+        renderedPixelWidth = candidate.image.pixelWidth
+        renderedPixelHeight = candidate.image.pixelHeight
+        renderedCellAspectRatio = cellAspectRatio
         return out
     }
 
@@ -202,6 +248,15 @@ public struct KittyImageLayerState: Sendable, Equatable {
         renderedPlacement = nil
         renderedModifiedSeconds = nil
         renderedSize = nil
+        renderedPixelWidth = nil
+        renderedPixelHeight = nil
+        renderedCellAspectRatio = nil
+    }
+
+    private static func effectiveCellAspectRatio(for terminalSize: TerminalSize) -> Double {
+        let w = terminalSize.cellWidthPx
+        let h = terminalSize.cellHeightPx
+        return (w > 0 && h > 0) ? (w / h) : 0.5
     }
 
     private mutating func allocateImageID() -> UInt32 {
