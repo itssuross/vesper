@@ -1,7 +1,42 @@
 import Darwin
 import Foundation
+import VesperCore
 
 public enum FileOperations {
+    public static func canonicalPath(of path: String) -> String {
+        let normalized = ExplorerState.normalizePath(path)
+        guard !normalized.isEmpty else { return normalized }
+
+        if let resolved = resolveExistingPath(normalized) {
+            return resolved
+        }
+
+        // Walk up until an existing ancestor resolves via realpath(3), then re-append tail components.
+        var trailing: [String] = []
+        var cursor = normalized
+        while let parent = ExplorerState.parentDirectory(of: cursor),
+              let leaf = ExplorerState.lastPathComponent(of: cursor) {
+            trailing.append(leaf)
+            cursor = parent
+            if let resolvedAncestor = resolveExistingPath(cursor) {
+                var result = resolvedAncestor
+                for component in trailing.reversed() {
+                    result = joinPath(result, component)
+                }
+                return result
+            }
+        }
+
+        return normalized
+    }
+
+    public static func isSameOrDescendant(child: String, ancestor: String) -> Bool {
+        let resolvedChild = canonicalPath(of: child)
+        let resolvedAncestor = canonicalItemPath(of: ancestor)
+        if resolvedChild == resolvedAncestor { return true }
+        if resolvedAncestor == "/" { return resolvedChild.hasPrefix("/") }
+        return resolvedChild.hasPrefix(resolvedAncestor + "/")
+    }
     public static func uniqueDestinationPath(forFileName name: String, inDirectory dir: String) -> String {
         let base = stripTrailingSlashes(dir)
         let initial = joinPath(base, name)
@@ -30,6 +65,9 @@ public enum FileOperations {
         }
 
         if (srcStat.st_mode & S_IFMT) == S_IFDIR {
+            if isSameOrDescendant(child: normalizedDst, ancestor: normalizedSrc) {
+                throw ErrnoError(EINVAL)
+            }
             if entryExists(at: normalizedDst) {
                 throw ErrnoError(EEXIST)
             }
@@ -43,11 +81,28 @@ public enum FileOperations {
         let normalizedSrc = stripTrailingSlashes(src)
         let normalizedDst = stripTrailingSlashes(dst)
 
-        if rename(normalizedSrc, normalizedDst) == 0 {
+        var srcStat = stat()
+        if lstat(normalizedSrc, &srcStat) == 0,
+           (srcStat.st_mode & S_IFMT) == S_IFDIR,
+           isSameOrDescendant(child: normalizedDst, ancestor: normalizedSrc) {
+            throw ErrnoError(EINVAL)
+        }
+
+        if renamex_np(normalizedSrc, normalizedDst, UInt32(RENAME_EXCL)) == 0 {
             return
         }
 
-        let err = errno
+        var err = errno
+        if err == ENOTSUP {
+            if entryExists(at: normalizedDst) {
+                throw ErrnoError(EEXIST)
+            }
+            if rename(normalizedSrc, normalizedDst) == 0 {
+                return
+            }
+            err = errno
+        }
+
         guard err == EXDEV else {
             throw ErrnoError(err)
         }
@@ -166,6 +221,29 @@ public enum FileOperations {
         if rmdir(path) != 0 {
             throw ErrnoError(errno)
         }
+    }
+
+    private static func resolveExistingPath(_ path: String) -> String? {
+        // SAFETY: realpath(path, nil) returns a malloc-allocated NUL-terminated buffer owned by the caller.
+        guard let raw = realpath(path, nil) else {
+            return nil
+        }
+        defer { free(raw) }
+        return ExplorerState.normalizePath(String(cString: raw))
+    }
+
+    private static func canonicalItemPath(of path: String) -> String {
+        let normalized = ExplorerState.normalizePath(path)
+        var st = stat()
+        // Do not dereference a final symlink component because copy/move operates on the symlink entry itself.
+        if lstat(normalized, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            if let parent = ExplorerState.parentDirectory(of: normalized),
+               let leaf = ExplorerState.lastPathComponent(of: normalized) {
+                return joinPath(canonicalPath(of: parent), leaf)
+            }
+            return normalized
+        }
+        return canonicalPath(of: normalized)
     }
 
     private static func entryExists(at path: String) -> Bool {
