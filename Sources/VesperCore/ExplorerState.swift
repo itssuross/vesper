@@ -35,6 +35,7 @@ public struct ExplorerState: Sendable, Equatable {
     public var showHidden: Bool
     public var mode: ExplorerMode
     public var clipboard: ClipboardState?
+    public var pendingCutPaths: [String]
     public var statusMessage: String?
     public var terminalCols: Int
     public var terminalRows: Int
@@ -54,6 +55,7 @@ public struct ExplorerState: Sendable, Equatable {
         showHidden: Bool = false,
         mode: ExplorerMode = .normal,
         clipboard: ClipboardState? = nil,
+        pendingCutPaths: [String] = [],
         statusMessage: String? = nil,
         terminalCols: Int = 80,
         terminalRows: Int = 24,
@@ -74,6 +76,7 @@ public struct ExplorerState: Sendable, Equatable {
         self.showHidden = showHidden
         self.mode = mode
         self.clipboard = clipboard
+        self.pendingCutPaths = pendingCutPaths
         self.statusMessage = statusMessage
         self.terminalCols = terminalCols
         self.terminalRows = terminalRows
