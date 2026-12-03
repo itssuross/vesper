@@ -53,6 +53,8 @@ public enum TerminalColor: Sendable, Equatable {
 // [0..15] utf8, [16] utf8Len, [17] width, [18..19] attrs,
 // [20..23] fgPacked, [24..27] bgPacked, [28..31] hyperlinkID.
 public struct Cell: Equatable, BitwiseCopyable, Sendable {
+    public static let maxInlineUTF8Bytes = 16
+
     public var utf8: InlineArray<16, UInt8>
     public var utf8Len: UInt8
     public var width: UInt8
@@ -144,7 +146,7 @@ public struct Cell: Equatable, BitwiseCopyable, Sendable {
         var count = 0
         var overflow = false
         for byte in character.utf8 {
-            if count == 16 {
+            if count == Self.maxInlineUTF8Bytes {
                 overflow = true
                 break
             }
