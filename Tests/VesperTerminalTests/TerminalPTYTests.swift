@@ -237,8 +237,9 @@ final class TerminalPTYTests: XCTestCase {
         XCTAssertEqual(rawTermios.c_lflag & tcflag_t(ICANON), 0)
         XCTAssertEqual(rawTermios.c_lflag & tcflag_t(ECHO), 0)
         XCTAssertEqual(rawTermios.c_lflag & tcflag_t(ISIG), 0)
-        XCTAssertEqual(rawTermios.c_cc.16, 0)
+        XCTAssertEqual(rawTermios.c_cc.16, 1)
         XCTAssertEqual(rawTermios.c_cc.17, 0)
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
 
         let expectedEnter = "\u{1B}[?1049h\u{1B}[?25l\u{1B}[?2004h\u{1B}[?1000;1006h\u{1B}[>1u"
         let enterBytes = drainer.takeWhen { $0.count >= expectedEnter.utf8.count }
@@ -250,6 +251,7 @@ final class TerminalPTYTests: XCTestCase {
         var restoredTermios = termios()
         XCTAssertEqual(tcgetattr(replicaFD, &restoredTermios), 0)
         XCTAssertEqual(restoredTermios.c_lflag, initialTermios.c_lflag)
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
 
         let expectedRestore =
             "\u{1B}_Ga=d,d=A,q=2\u{1B}\\\u{1B}[<u\u{1B}[?1000;1006l\u{1B}[?2004l\u{1B}[?25h\u{1B}[?1049l"
@@ -384,6 +386,191 @@ final class TerminalPTYTests: XCTestCase {
             .key(TerminalKey(code: .character("j"))),
             .key(TerminalKey(code: .character("a"), modifiers: .control)),
         ])
+    }
+
+    func testMakeInputStreamSurvivesMultiChunkKeypressesAndEndsOnTrueEOF() async throws {
+        var primaryFD: Int32 = -1
+        var replicaFD: Int32 = -1
+        var ws = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 800, ws_ypixel: 480)
+
+        XCTAssertEqual(openpty(&primaryFD, &replicaFD, nil, nil, &ws), 0)
+        var primaryClosed = false
+        let drainer = PTYDrainer(fd: primaryFD)
+        defer {
+            drainer.stop()
+            if !primaryClosed {
+                close(primaryFD)
+            }
+            close(replicaFD)
+        }
+
+        let session = TerminalSession(inputFD: replicaFD, outputFD: replicaFD, capabilities: .ghostty)
+        defer { session.restore() }
+
+        try session.enter()
+        let enableLen = TerminalSession.enableSequence(for: .ghostty).count
+        _ = drainer.takeWhen { $0.count >= enableLen }
+
+        let stream = session.makeInputStream()
+        var iterator = stream.makeAsyncIterator()
+
+        writeAll(fd: primaryFD, bytes: Array("j".utf8))
+        let firstChunk = await iterator.next()
+        XCTAssertEqual(firstChunk, Array("j".utf8))
+
+        try await Task.sleep(for: .milliseconds(25))
+
+        writeAll(fd: primaryFD, bytes: Array("k".utf8))
+        let secondChunk = await iterator.next()
+        XCTAssertEqual(secondChunk, Array("k".utf8))
+
+        drainer.stop()
+        close(primaryFD)
+        primaryClosed = true
+
+        let eofChunk = await iterator.next()
+        XCTAssertNil(eofChunk)
+    }
+
+    func testONonBlockRestoredAfterSessionRestoreAndStandaloneInputStreamCancellation() async throws {
+        var primaryFD: Int32 = -1
+        var replicaFD: Int32 = -1
+        var ws = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 800, ws_ypixel: 480)
+
+        XCTAssertEqual(openpty(&primaryFD, &replicaFD, nil, nil, &ws), 0)
+        let drainer = PTYDrainer(fd: primaryFD)
+        defer {
+            drainer.stop()
+            close(primaryFD)
+            close(replicaFD)
+        }
+
+        // Case 1: Blocking fd -> enter sets O_NONBLOCK -> restore clears O_NONBLOCK.
+        let initialFlags = fcntl(replicaFD, F_GETFL)
+        XCTAssertGreaterThanOrEqual(initialFlags, 0)
+        XCTAssertEqual(initialFlags & O_NONBLOCK, 0)
+
+        let session = TerminalSession(inputFD: replicaFD, outputFD: replicaFD, capabilities: .ghostty)
+        try session.enter()
+        let enableLen = TerminalSession.enableSequence(for: .ghostty).count
+        _ = drainer.takeWhen { $0.count >= enableLen }
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        session.restore()
+        let restoreLen = TerminalSession.restoreSequence(for: .ghostty).count
+        _ = drainer.takeWhen { $0.count >= restoreLen }
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        // Case 2: Standalone makeInputStream sets O_NONBLOCK and clears it on cancellation.
+        let standaloneStream = TerminalSession.makeInputStream(fd: replicaFD)
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+        let readerTask = Task<Void, Never> {
+            for await _ in standaloneStream {
+                break
+            }
+        }
+        readerTask.cancel()
+        await readerTask.value
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        // Case 3: Pre-existing O_NONBLOCK is preserved across enter() and restore().
+        XCTAssertEqual(fcntl(replicaFD, F_SETFL, initialFlags | O_NONBLOCK), 0)
+        try session.enter()
+        _ = drainer.takeWhen { $0.count >= enableLen }
+        session.restore()
+        _ = drainer.takeWhen { $0.count >= restoreLen }
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+        XCTAssertEqual(fcntl(replicaFD, F_SETFL, initialFlags), 0)
+    }
+
+    func testONonBlockReappliedAfterExternalClearAndResume() async throws {
+        var primaryFD: Int32 = -1
+        var replicaFD: Int32 = -1
+        var ws = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 800, ws_ypixel: 480)
+
+        XCTAssertEqual(openpty(&primaryFD, &replicaFD, nil, nil, &ws), 0)
+        let drainer = PTYDrainer(fd: primaryFD)
+        defer {
+            drainer.stop()
+            close(primaryFD)
+            close(replicaFD)
+        }
+
+        let session = TerminalSession(inputFD: replicaFD, outputFD: replicaFD, capabilities: .ghostty)
+        defer { session.restore() }
+
+        try session.enter()
+        let enableLen = TerminalSession.enableSequence(for: .ghostty).count
+        let restoreLen = TerminalSession.restoreSequence(for: .ghostty).count
+        _ = drainer.takeWhen { $0.count >= enableLen }
+
+        let stream = session.makeInputStream()
+        var iterator = stream.makeAsyncIterator()
+
+        session.restore()
+        _ = drainer.takeWhen { $0.count >= restoreLen }
+
+        // Simulate shell clearing O_NONBLOCK while suspended.
+        let flagsAfterRestore = fcntl(replicaFD, F_GETFL)
+        XCTAssertGreaterThanOrEqual(flagsAfterRestore, 0)
+        XCTAssertEqual(fcntl(replicaFD, F_SETFL, flagsAfterRestore & ~O_NONBLOCK), 0)
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        try session.resume()
+        _ = drainer.takeWhen { $0.count >= enableLen }
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        writeAll(fd: primaryFD, bytes: Array("a".utf8))
+        let first = await iterator.next()
+        XCTAssertEqual(first, Array("a".utf8))
+
+        try await Task.sleep(for: .milliseconds(25))
+
+        writeAll(fd: primaryFD, bytes: Array("b".utf8))
+        let second = await iterator.next()
+        XCTAssertEqual(second, Array("b".utf8))
+    }
+
+    func testInactiveSuspendIsNoOpAndEmergencyRestoreRestoresFlags() throws {
+        var primaryFD: Int32 = -1
+        var replicaFD: Int32 = -1
+        var ws = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 800, ws_ypixel: 480)
+
+        XCTAssertEqual(openpty(&primaryFD, &replicaFD, nil, nil, &ws), 0)
+        let drainer = PTYDrainer(fd: primaryFD)
+        defer {
+            drainer.stop()
+            close(primaryFD)
+            close(replicaFD)
+        }
+
+        let session = TerminalSession(inputFD: replicaFD, outputFD: replicaFD, capabilities: .ghostty)
+
+        // Calling suspend() while inactive must be a no-op and must not raise SIGTSTP.
+        session.suspend()
+        XCTAssertFalse(session.isActive)
+
+        var initialTermios = termios()
+        XCTAssertEqual(tcgetattr(replicaFD, &initialTermios), 0)
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        try session.enter()
+        let enableLen = TerminalSession.enableSequence(for: .ghostty).count
+        _ = drainer.takeWhen { $0.count >= enableLen }
+        XCTAssertNotEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        TerminalSession.emergencyRestoreFromSignal()
+        let restoreLen = TerminalSession.restoreSequence(for: .ghostty).count
+        let restoreBytes = drainer.takeWhen { $0.count >= restoreLen }
+        XCTAssertEqual(restoreBytes, TerminalSession.restoreSequence(for: .ghostty))
+        XCTAssertEqual(fcntl(replicaFD, F_GETFL) & O_NONBLOCK, 0)
+
+        var restoredTermios = termios()
+        XCTAssertEqual(tcgetattr(replicaFD, &restoredTermios), 0)
+        // Darwin sets transient PENDIN when re-enabling ICANON via TCSANOW.
+        XCTAssertEqual(restoredTermios.c_lflag & ~tcflag_t(PENDIN), initialTermios.c_lflag)
+
+        session.restore()
     }
 }
 
