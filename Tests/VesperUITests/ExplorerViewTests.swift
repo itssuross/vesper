@@ -195,4 +195,46 @@ final class ExplorerViewTests: XCTestCase {
         XCTAssertTrue(trashANSI.contains("… and 2 more"))
         XCTAssertTrue(trashANSI.contains("[y] Move to Trash"))
     }
+
+    func testHighlightedFilterMatchWithOverflowZWJFilename() {
+        let zwjEntry = FileEntry(
+            name: "👨‍👩‍👧‍👦_report.txt",
+            fullPath: "/Users/dev/vesper/👨‍👩‍👧‍👦_report.txt",
+            kind: .file,
+            size: 512,
+            permissions: 0o644
+        )
+        var state = sampleState(mode: .filter(query: "rep"), cols: 100, rows: 20)
+        state.rawEntries = [zwjEntry]
+        state.visibleEntries = [zwjEntry]
+        state.selectedIndex = 0
+
+        var buffer = ScreenBuffer(cols: 100, rows: 20)
+        // Seed previous frame with 'Z' to catch any skipped column from an orphaned continuation cell.
+        for y in 0..<20 {
+            buffer.writeString(x: 0, y: y, maxWidth: 100, text: String(repeating: "Z", count: 100))
+        }
+        _ = buffer.renderDiff(capabilities: .ghostty)
+
+        _ = ExplorerView.render(
+            into: &buffer,
+            context: RenderContext(state: state, preview: .empty, theme: .tokyoNight, icons: .ascii)
+        )
+
+        for y in 0..<buffer.rows {
+            for x in 0..<buffer.cols {
+                if buffer.cell(x: x, y: y)?.width == 0 {
+                    XCTAssertTrue(
+                        x > 0 && buffer.cell(x: x - 1, y: y)?.width == 2,
+                        "Orphaned continuation cell at (\(x), \(y))"
+                    )
+                }
+            }
+        }
+
+        let diff = String(decoding: buffer.renderDiff(capabilities: .ghostty), as: UTF8.self)
+        XCTAssertTrue(diff.contains("\u{FFFD}_"))
+        XCTAssertTrue(diff.contains("ort.txt"))
+        XCTAssertFalse(diff.contains("ZZZZ"))
+    }
 }
