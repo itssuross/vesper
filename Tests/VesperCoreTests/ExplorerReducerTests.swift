@@ -231,8 +231,25 @@ final class ExplorerReducerTests: XCTestCase {
         XCTAssertEqual(cutEffects, [.syncSystemClipboard(["/work/c.txt"])])
         XCTAssertEqual(state.clipboard, ClipboardState(mode: .cut, paths: ["/work/c.txt"]))
 
+        let sameDirPaste = ExplorerReducer.reduce(state: &state, action: .paste)
+        XCTAssertEqual(sameDirPaste, [])
+        XCTAssertEqual(state.clipboard, ClipboardState(mode: .cut, paths: ["/work/c.txt"]))
+
+        _ = ExplorerReducer.reduce(state: &state, action: .jumpToPath("/dest"))
         let pasteMove = ExplorerReducer.reduce(state: &state, action: .paste)
-        XCTAssertEqual(pasteMove, [.movePaths(["/work/c.txt"], destinationDirectory: "/work")])
+        XCTAssertEqual(pasteMove, [.movePaths(["/work/c.txt"], destinationDirectory: "/dest")])
+        XCTAssertEqual(state.clipboard, ClipboardState(mode: .cut, paths: ["/work/c.txt"]))
+
+        _ = ExplorerReducer.reduce(state: &state, action: .operationFailed(message: "Move failed: Permission denied"))
+        XCTAssertEqual(state.clipboard, ClipboardState(mode: .cut, paths: ["/work/c.txt"]))
+
+        // Unrelated operation completion while no move is pending must not wipe the cut clipboard.
+        _ = ExplorerReducer.reduce(state: &state, action: .operationCompleted(message: "Moved 1 item to Trash"))
+        XCTAssertEqual(state.clipboard, ClipboardState(mode: .cut, paths: ["/work/c.txt"]))
+
+        let retryMove = ExplorerReducer.reduce(state: &state, action: .paste)
+        XCTAssertEqual(retryMove, [.movePaths(["/work/c.txt"], destinationDirectory: "/dest")])
+        _ = ExplorerReducer.reduce(state: &state, action: .operationCompleted(message: "Moved 1 item"))
         XCTAssertNil(state.clipboard)
     }
 
