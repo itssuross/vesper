@@ -38,9 +38,69 @@ swift build -c release
 
 The compiled release binary is written to `.build/release/vesper`.
 
+## Usage & CLI Flags
+
+```sh
+vesper [options] [path]
+```
+
+| Flag | Description |
+| --- | --- |
+| `[path]` | Starting directory or file (defaults to current working directory; expands `~`) |
+| `--cwd-file <path>` | Write the last visited directory to `<path>` on clean exit |
+| `--no-graphics` | Disable Kitty Graphics image previews |
+| `--theme <native\|tokyo-night>` | Color theme (`native` inherits terminal palette and transparency) |
+| `--icons <auto\|nerd\|unicode\|ascii>` | Icon preset (`auto` selects Nerd Fonts on Ghostty) |
+| `-a`, `--show-hidden` | Show hidden files on startup |
+| `-v`, `--version` | Print version information |
+| `-h`, `--help` | Show help message |
+
+## Keybindings
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `↓` / `↑`, mouse wheel | Move selection down / up |
+| `l` / `→` / `Enter` | Enter directory or open file |
+| `h` / `←` / `Backspace` | Go to parent directory |
+| `gg` / `G` | Jump to first / last entry |
+| `Ctrl+u` / `Ctrl+d`, `PgUp` / `PgDn` | Page up / page down |
+| `gh` / `gr` | Jump to `~` / `/` |
+| `/` | Interactive fuzzy filter (`Enter` confirm, `Esc` cancel) |
+| `.` | Toggle hidden files |
+| `s` / `S` | Cycle sort key / toggle sort direction |
+| `Space` | Toggle mark on selected entry |
+| `yy` / `dd` / `p` | Yank (copy) / cut / paste (APFS `clonefile` CoW) |
+| `D` / `Delete` | Move selected or marked items to macOS Trash (with confirmation) |
+| `o` / `O` | Open with default app / reveal in Finder |
+| `Ctrl+r` | Refresh active directory and preview |
+| `?` | Toggle keybindings help overlay |
+| `q` / `Ctrl+c` | Quit |
+
+## Shell Integration (`cd` on Exit)
+
+Add this wrapper function to `~/.zshrc` to change your shell's working directory to the last folder visited in Vesper (see [docs/cli-runtime.md](docs/cli-runtime.md) for `fish`):
+
+```zsh
+v() {
+  local tmp cwd
+  tmp="$(mktemp -t vesper-cwd.XXXXXX)" || return 1
+  command vesper --cwd-file "$tmp" "$@"
+  local status_code=$?
+  if [[ -r "$tmp" ]]; then
+    IFS= read -r cwd < "$tmp"
+    if [[ -n "$cwd" && "$cwd" != "$PWD" && -d "$cwd" ]]; then
+      builtin cd -- "$cwd"
+    fi
+  fi
+  rm -f -- "$tmp"
+  return $status_code
+}
+```
+
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [CLI Runtime & Shell Integration](docs/cli-runtime.md)
 - [Roadmap](docs/roadmap.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
