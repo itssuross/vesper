@@ -103,7 +103,9 @@ final class CellAndDisplayWidthTests: XCTestCase {
 
         XCTAssertEqual(DisplayWidth.cellWidth(of: "🔥"), 2)
         XCTAssertEqual(DisplayWidth.cellWidth(of: "🇺🇸"), 2)
-        XCTAssertEqual(DisplayWidth.cellWidth(of: "👨‍👩‍👧‍👦"), 2)
+        XCTAssertEqual(DisplayWidth.cellWidth(of: "👨‍💻"), 2)
+        XCTAssertEqual(DisplayWidth.cellWidth(of: "🏳️‍🌈"), 2)
+        XCTAssertEqual(DisplayWidth.cellWidth(of: "👨‍👩‍👧‍👦"), 1)
         XCTAssertEqual(DisplayWidth.cellWidth(of: "❤️"), 2)
         XCTAssertEqual(DisplayWidth.cellWidth(of: "❤\u{FE0E}"), 1)
 
@@ -122,5 +124,30 @@ final class CellAndDisplayWidthTests: XCTestCase {
         XCTAssertEqual(DisplayWidth.truncate("你好世界", maxColumns: 4), "你…")
         XCTAssertLessThanOrEqual(DisplayWidth.displayWidth(of: DisplayWidth.truncate("你好世界", maxColumns: 4)), 4)
         XCTAssertEqual(DisplayWidth.truncate("🔥🚀✨", maxColumns: 3), "🔥…")
+    }
+
+    func testOverflowGraphemeWidthAgreesBetweenDisplayWidthAndCell() {
+        XCTAssertEqual(MemoryLayout<Cell>.stride, 32)
+
+        let overflowClusters: [Character] = [
+            "👨‍👩‍👧‍👦",
+            "👨‍👩‍👧",
+            "👩🏽‍❤️‍💋‍👨",
+        ]
+        for cluster in overflowClusters {
+            XCTAssertGreaterThan(cluster.utf8.count, Cell.maxInlineUTF8Bytes)
+            let displayW = DisplayWidth.cellWidth(of: cluster)
+            let cell = Cell.make(cluster, width: 2)
+            XCTAssertEqual(displayW, 1)
+            XCTAssertEqual(Int(cell.width), displayW)
+            XCTAssertEqual(cell.utf8Len, 3)
+            XCTAssertEqual(cell.utf8[0], 0xEF)
+            XCTAssertEqual(cell.utf8[1], 0xBF)
+            XCTAssertEqual(cell.utf8[2], 0xBD)
+        }
+
+        XCTAssertEqual(DisplayWidth.displayWidth(of: "👨‍👩‍👧‍👦A"), 2)
+        XCTAssertEqual(DisplayWidth.truncate("👨‍👩‍👧‍👦ABCD", maxColumns: 5), "👨‍👩‍👧‍👦ABCD")
+        XCTAssertEqual(DisplayWidth.truncate("👨‍👩‍👧‍👦ABCDE", maxColumns: 5), "👨‍👩‍👧‍👦ABC…")
     }
 }
