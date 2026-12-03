@@ -138,4 +138,92 @@ final class InputParserTests: XCTestCase {
         XCTAssertFalse(parser.hasPendingEscape)
         XCTAssertEqual(parser.flushPendingEscape(), [])
     }
+
+    func testLongNumericCSISGRAndKittySequencesDoNotOverflow() {
+        var parser = InputParser()
+        let huge = String(repeating: "9", count: 30)
+        let malformedSequences = [
+            "\u{1B}[\(huge)A",
+            "\u{1B}[1;\(huge)A",
+            "\u{1B}[<\(huge);1;1M",
+            "\u{1B}[<0;\(huge);1M",
+            "\u{1B}[<0;1;\(huge)m",
+            "\u{1B}[\(huge)u",
+            "\u{1B}[97;\(huge)u",
+            "\u{1B}[97:\(huge);2u",
+        ]
+
+        for seq in malformedSequences {
+            let events = parser.feed(Array((seq + "x").utf8))
+            XCTAssertEqual(
+                events,
+                [.key(TerminalKey(code: .character("x")))],
+                "Sequence \(seq.debugDescription) should return nil without crashing and recover to .ground"
+            )
+            XCTAssertFalse(parser.hasPendingEscape)
+        }
+    }
+
+    func testKittyPUAKeysShiftTabAndShiftedSubparams() {
+        var parser = InputParser()
+        let seq =
+            "\u{1B}[57358u" +
+            "\u{1B}[57360u" +
+            "\u{1B}[57428u" +
+            "\u{1B}[57441u" +
+            "\u{1B}[63743u" +
+            "\u{1B}[57414u" +
+            "\u{1B}[57404u" +
+            "\u{1B}[57419u" +
+            "\u{1B}[57426u" +
+            "\u{1B}[9;2u" +
+            "\u{1B}[9;6u" +
+            "\u{1B}[47:63;2u" +
+            "\u{1B}[47:63;1u"
+
+        let events = parser.feed(Array(seq.utf8))
+        XCTAssertEqual(events, [
+            .key(TerminalKey(code: .enter)),
+            .key(TerminalKey(code: .character("5"))),
+            .key(TerminalKey(code: .up)),
+            .key(TerminalKey(code: .delete)),
+            .key(TerminalKey(code: .backtab)),
+            .key(TerminalKey(code: .backtab, modifiers: .control)),
+            .key(TerminalKey(code: .character("?"), modifiers: .shift)),
+            .key(TerminalKey(code: .character("/"))),
+        ])
+    }
+
+    func testBracketedPasteCapsBufferAndRecoversAtSentinel() {
+        var parser = InputParser()
+        let oversized = Array("\u{1B}[200~".utf8)
+            + [UInt8](repeating: 0x61, count: InputParser.maxPasteBytes + 4096)
+            + Array("\u{1B}[201~q".utf8)
+
+        let events = parser.feed(oversized)
+        XCTAssertEqual(events.count, 2)
+        if case .paste(let text) = events[0] {
+            XCTAssertEqual(text.utf8.count, InputParser.maxPasteBytes)
+        } else {
+            XCTFail("Expected .paste event")
+        }
+        XCTAssertEqual(events[1], .key(TerminalKey(code: .character("q"))))
+
+        // Sentinel arriving right across the cap boundary still terminates cleanly.
+        let boundary = Array("\u{1B}[200~".utf8)
+            + [UInt8](repeating: 0x62, count: InputParser.maxPasteBytes - 2)
+            + Array("\u{1B}[201~z".utf8)
+        let boundaryEvents = parser.feed(boundary)
+        XCTAssertEqual(boundaryEvents.count, 2)
+        if case .paste(let text) = boundaryEvents[0] {
+            XCTAssertEqual(text.utf8.count, InputParser.maxPasteBytes - 2)
+        } else {
+            XCTFail("Expected .paste event at boundary")
+        }
+        XCTAssertEqual(boundaryEvents[1], .key(TerminalKey(code: .character("z"))))
+
+        // Partial sentinel inside paste body is preserved and followed by real sentinel.
+        let embedded = Array("\u{1B}[200~abc\u{1B}[20X\u{1B}\u{1B}[201~".utf8)
+        XCTAssertEqual(parser.feed(embedded), [.paste("abc\u{1B}[20X\u{1B}")])
+    }
 }
