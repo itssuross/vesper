@@ -81,6 +81,85 @@ final class BulkDirectoryScannerTests: XCTestCase {
         XCTAssertEqual(symlink.kind, .symlink)
         XCTAssertTrue(symlink.isSymlink)
         XCTAssertEqual(symlink.symlinkTarget, "regular.txt")
+        XCTAssertEqual(symlink.symlinkTargetKind, .file)
+        XCTAssertFalse(symlink.isBrokenSymlink)
+        XCTAssertFalse(symlink.isNavigableDirectory)
+    }
+
+    func testSymlinkTargetClassificationForDirectoriesFilesPackagesBrokenAndLoops() throws {
+        let root = try makeTempDir()
+
+        let subdirURL = root.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: subdirURL, withIntermediateDirectories: false)
+
+        let regularURL = root.appendingPathComponent("note.txt")
+        try Data("hello".utf8).write(to: regularURL)
+
+        let appBundleURL = root.appendingPathComponent("Demo.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appBundleURL, withIntermediateDirectories: false)
+
+        let dirLink = root.appendingPathComponent("dir-link")
+        try FileManager.default.createSymbolicLink(atPath: dirLink.path, withDestinationPath: "real-dir")
+
+        let fileLink = root.appendingPathComponent("file-link")
+        try FileManager.default.createSymbolicLink(atPath: fileLink.path, withDestinationPath: "note.txt")
+
+        let appLink = root.appendingPathComponent("app-link")
+        try FileManager.default.createSymbolicLink(atPath: appLink.path, withDestinationPath: "Demo.app")
+
+        let brokenLink = root.appendingPathComponent("broken-link")
+        try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "does-not-exist")
+
+        let loopA = root.appendingPathComponent("loop-a")
+        let loopB = root.appendingPathComponent("loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopA.path, withDestinationPath: "loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopB.path, withDestinationPath: "loop-a")
+
+        let entries = try BulkDirectoryScanner.scan(path: root.path)
+        let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+
+        let scannedDirLink = try XCTUnwrap(byName["dir-link"])
+        XCTAssertEqual(scannedDirLink.kind, .symlink)
+        XCTAssertTrue(scannedDirLink.isSymlink)
+        XCTAssertEqual(scannedDirLink.symlinkTarget, "real-dir")
+        XCTAssertEqual(scannedDirLink.symlinkTargetKind, .directory)
+        XCTAssertFalse(scannedDirLink.isPackage)
+        XCTAssertFalse(scannedDirLink.isBrokenSymlink)
+        XCTAssertTrue(scannedDirLink.isNavigableDirectory)
+
+        let scannedFileLink = try XCTUnwrap(byName["file-link"])
+        XCTAssertEqual(scannedFileLink.kind, .symlink)
+        XCTAssertTrue(scannedFileLink.isSymlink)
+        XCTAssertEqual(scannedFileLink.symlinkTarget, "note.txt")
+        XCTAssertEqual(scannedFileLink.symlinkTargetKind, .file)
+        XCTAssertFalse(scannedFileLink.isPackage)
+        XCTAssertFalse(scannedFileLink.isBrokenSymlink)
+        XCTAssertFalse(scannedFileLink.isNavigableDirectory)
+
+        let scannedAppLink = try XCTUnwrap(byName["app-link"])
+        XCTAssertEqual(scannedAppLink.kind, .symlink)
+        XCTAssertTrue(scannedAppLink.isSymlink)
+        XCTAssertEqual(scannedAppLink.symlinkTarget, "Demo.app")
+        XCTAssertEqual(scannedAppLink.symlinkTargetKind, .directory)
+        XCTAssertTrue(scannedAppLink.isPackage)
+        XCTAssertFalse(scannedAppLink.isBrokenSymlink)
+        XCTAssertFalse(scannedAppLink.isNavigableDirectory)
+
+        let scannedBroken = try XCTUnwrap(byName["broken-link"])
+        XCTAssertEqual(scannedBroken.kind, .symlink)
+        XCTAssertTrue(scannedBroken.isSymlink)
+        XCTAssertEqual(scannedBroken.symlinkTarget, "does-not-exist")
+        XCTAssertNil(scannedBroken.symlinkTargetKind)
+        XCTAssertTrue(scannedBroken.isBrokenSymlink)
+        XCTAssertFalse(scannedBroken.isNavigableDirectory)
+
+        let scannedLoopA = try XCTUnwrap(byName["loop-a"])
+        XCTAssertEqual(scannedLoopA.kind, .symlink)
+        XCTAssertTrue(scannedLoopA.isSymlink)
+        XCTAssertEqual(scannedLoopA.symlinkTarget, "loop-b")
+        XCTAssertNil(scannedLoopA.symlinkTargetKind)
+        XCTAssertTrue(scannedLoopA.isBrokenSymlink)
+        XCTAssertFalse(scannedLoopA.isNavigableDirectory)
     }
 
     func testMultiBatchScanningWithSmallBuffer() throws {
