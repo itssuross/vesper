@@ -206,6 +206,8 @@ public enum AppRuntime {
         }
 
         func renderFrame() {
+            guard session.isActive else { return }
+
             let context = RenderContext(
                 state: state,
                 preview: currentPreviewModel,
@@ -271,6 +273,7 @@ public enum AppRuntime {
         }
 
         func handleSuspend() {
+            guard session.isActive else { return }
             decoder.cancelTimer()
             let clearBytes = imageLayer.clearSequence()
             if !clearBytes.isEmpty {
@@ -288,9 +291,13 @@ public enum AppRuntime {
                     screenBuffer.resize(cols: Int(newSize.cols), rows: Int(newSize.rows))
                     await dispatch(.terminalResized(cols: Int(newSize.cols), rows: Int(newSize.rows)))
                     if currentPreviewImage != nil, let selected = state.selectedEntry {
-                        let clearBytes = imageLayer.clearSequence()
-                        if !clearBytes.isEmpty {
-                            Self.writeAll(fd: session.outputFD, bytes: clearBytes)
+                        if session.isActive {
+                            let clearBytes = imageLayer.clearSequence()
+                            if !clearBytes.isEmpty {
+                                Self.writeAll(fd: session.outputFD, bytes: clearBytes)
+                            }
+                        } else {
+                            imageLayer.reset()
                         }
                         currentPreviewImage = nil
                         lastRenderOutput = nil
@@ -323,6 +330,9 @@ public enum AppRuntime {
                     }
                     imageLayer.reset()
                     await executor.invalidatePreview(path: state.currentPath)
+                    if let selected = state.selectedEntry {
+                        await executor.invalidatePreview(path: selected.fullPath)
+                    }
                     await dispatch(.refresh)
                 }
 
@@ -404,14 +414,18 @@ public enum AppRuntime {
                 break
             }
 
-            renderFrame()
+            if session.isActive {
+                renderFrame()
+            }
         }
 
         await executor.cancelAll()
 
-        let clearBytes = imageLayer.clearSequence()
-        if !clearBytes.isEmpty {
-            Self.writeAll(fd: session.outputFD, bytes: clearBytes)
+        if session.isActive {
+            let clearBytes = imageLayer.clearSequence()
+            if !clearBytes.isEmpty {
+                Self.writeAll(fd: session.outputFD, bytes: clearBytes)
+            }
         }
         session.restore()
 
