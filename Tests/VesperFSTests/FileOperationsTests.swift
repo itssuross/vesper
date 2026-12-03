@@ -88,6 +88,64 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dst), payload)
     }
 
+    func testMoveItemRejectsExistingDestinationWithEEXISTAndPreservesBothFiles() throws {
+        let root = try makeTempDir()
+        let src = root.appendingPathComponent("source.txt")
+        let dst = root.appendingPathComponent("existing.txt")
+        let srcPayload = Data("source-contents".utf8)
+        let dstPayload = Data("existing-contents".utf8)
+        try srcPayload.write(to: src)
+        try dstPayload.write(to: dst)
+
+        XCTAssertThrowsError(try FileOperations.moveItem(from: src.path, to: dst.path)) { error in
+            XCTAssertEqual(error as? ErrnoError, ErrnoError(EEXIST))
+        }
+
+        XCTAssertEqual(try Data(contentsOf: src), srcPayload)
+        XCTAssertEqual(try Data(contentsOf: dst), dstPayload)
+    }
+
+    func testCopyAndMoveRejectSymlinkIndirectedSelfDescendantDestination() throws {
+        let rawDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vesper-self-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawDir, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: rawDir)
+        }
+
+        let canonicalRoot = rawDir.resolvingSymlinksInPath()
+        let srcDir = canonicalRoot.appendingPathComponent("parent", isDirectory: true)
+        let insideDir = srcDir.appendingPathComponent("inside", isDirectory: true)
+        try FileManager.default.createDirectory(at: insideDir, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: srcDir.appendingPathComponent("file.txt"))
+
+        let symlinkToInside = canonicalRoot.appendingPathComponent("shortcut")
+        try FileManager.default.createSymbolicLink(atPath: symlinkToInside.path, withDestinationPath: insideDir.path)
+
+        XCTAssertTrue(FileOperations.isSameOrDescendant(child: symlinkToInside.path, ancestor: srcDir.path))
+        let uncanonicalSrc = rawDir.appendingPathComponent("parent").path
+        XCTAssertTrue(FileOperations.isSameOrDescendant(child: insideDir.path, ancestor: uncanonicalSrc))
+
+        let copyDst = symlinkToInside.appendingPathComponent("parent-copy")
+        XCTAssertThrowsError(try FileOperations.copyItem(from: srcDir.path, to: copyDst.path)) { error in
+            XCTAssertEqual(error as? ErrnoError, ErrnoError(EINVAL))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copyDst.path))
+
+        let moveDst = symlinkToInside.appendingPathComponent("parent-moved")
+        XCTAssertThrowsError(try FileOperations.moveItem(from: srcDir.path, to: moveDst.path)) { error in
+            XCTAssertEqual(error as? ErrnoError, ErrnoError(EINVAL))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: srcDir.appendingPathComponent("file.txt").path))
+
+        // Copying a symlink entry itself into its target directory is non-recursive and allowed.
+        let linkCopyDst = insideDir.appendingPathComponent("shortcut-copy")
+        try FileOperations.copyItem(from: symlinkToInside.path, to: linkCopyDst.path)
+        var linkStat = stat()
+        XCTAssertEqual(lstat(linkCopyDst.path, &linkStat), 0)
+        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+    }
+
     func testUniqueDestinationPathIncrementsOnCollision() throws {
         let root = try makeTempDir()
 
