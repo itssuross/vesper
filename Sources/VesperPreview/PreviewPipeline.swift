@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VesperCore
 import VesperFS
@@ -28,6 +29,10 @@ public final class PreviewPipeline: Sendable {
 
         if entry.isNavigableDirectory {
             return loadDirectory(entry: entry, cacheKey: key)
+        }
+
+        if let symlinkResult = loadSymlinkIfNeeded(entry: entry, cacheKey: key) {
+            return symlinkResult
         }
 
         if let specialResult = loadSpecialFileIfNeeded(entry: entry) {
@@ -154,9 +159,123 @@ public final class PreviewPipeline: Sendable {
         }
     }
 
+    private func loadSymlinkIfNeeded(
+        entry: FileEntry,
+        cacheKey: PreviewCacheKey
+    ) -> PreviewResult? {
+        guard entry.isSymlink || entry.kind == .symlink else { return nil }
+        let target = entry.symlinkTarget ?? readSymlinkTarget(path: entry.fullPath)
+
+        if entry.isBrokenSymlink {
+            var targetStat = stat()
+            let isLoop = stat(entry.fullPath, &targetStat) != 0 && errno == ELOOP
+            let result = makeBrokenSymlinkResult(entry: entry, target: target, isLoop: isLoop)
+            cache.insert(result, for: cacheKey)
+            return result
+        }
+
+        if let targetKind = entry.symlinkTargetKind {
+            if let special = makeSpecialFileResult(for: targetKind, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            if targetKind == .directory {
+                return nil
+            }
+            var targetStat = stat()
+            if stat(entry.fullPath, &targetStat) != 0 {
+                let err = errno
+                if err == ENOENT || err == ELOOP || err == ENOTDIR || err == ENAMETOOLONG {
+                    let result = makeBrokenSymlinkResult(entry: entry, target: target, isLoop: err == ELOOP)
+                    cache.insert(result, for: cacheKey)
+                    return result
+                }
+            }
+            return nil
+        }
+
+        var targetStat = stat()
+        guard stat(entry.fullPath, &targetStat) == 0 else {
+            let err = errno
+            if err == ENOENT || err == ELOOP || err == ENOTDIR || err == ENAMETOOLONG {
+                let result = makeBrokenSymlinkResult(entry: entry, target: target, isLoop: err == ELOOP)
+                cache.insert(result, for: cacheKey)
+                return result
+            }
+            return nil
+        }
+
+        switch targetStat.st_mode & S_IFMT {
+        case S_IFDIR:
+            if entry.isPackage {
+                return nil
+            }
+            return loadDirectory(entry: entry, cacheKey: cacheKey)
+        case S_IFREG:
+            return nil
+        case S_IFSOCK:
+            if let special = makeSpecialFileResult(for: .socket, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            return nil
+        case S_IFIFO:
+            if let special = makeSpecialFileResult(for: .fifo, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            return nil
+        case S_IFBLK:
+            if let special = makeSpecialFileResult(for: .blockDevice, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            return nil
+        case S_IFCHR:
+            if let special = makeSpecialFileResult(for: .charDevice, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            return nil
+        default:
+            if let special = makeSpecialFileResult(for: .unknown, entry: entry, symlinkTarget: target) {
+                cache.insert(special, for: cacheKey)
+                return special
+            }
+            return nil
+        }
+    }
+
+    private func makeBrokenSymlinkResult(
+        entry: FileEntry,
+        target: String?,
+        isLoop: Bool
+    ) -> PreviewResult {
+        let metadata = PreviewMetadata(
+            typeIdentifier: "public.symlink",
+            typeDescription: isLoop ? "Broken Symbolic Link (Loop)" : "Broken Symbolic Link",
+            byteSize: entry.size,
+            permissions: entry.permissions,
+            symlinkTarget: target
+        )
+        return PreviewResult(
+            path: entry.fullPath,
+            kind: .binary,
+            content: .metadataOnly(metadata)
+        )
+    }
+
     private func loadSpecialFileIfNeeded(entry: FileEntry) -> PreviewResult? {
+        makeSpecialFileResult(for: entry.kind, entry: entry, symlinkTarget: entry.symlinkTarget)
+    }
+
+    private func makeSpecialFileResult(
+        for kind: EntryKind,
+        entry: FileEntry,
+        symlinkTarget: String?
+    ) -> PreviewResult? {
         let descriptor: (id: String, desc: String)?
-        switch entry.kind {
+        switch kind {
         case .socket:
             descriptor = ("public.unix-socket", "Unix Socket")
         case .fifo:
@@ -177,7 +296,7 @@ public final class PreviewPipeline: Sendable {
             typeDescription: descriptor.desc,
             byteSize: entry.size,
             permissions: entry.permissions,
-            symlinkTarget: entry.symlinkTarget
+            symlinkTarget: symlinkTarget
         )
         return PreviewResult(
             path: entry.fullPath,
@@ -186,10 +305,26 @@ public final class PreviewPipeline: Sendable {
         )
     }
 
+    private func readSymlinkTarget(path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let count = readlink(path, &buffer, buffer.count)
+        guard count > 0 else { return nil }
+        return buffer.withUnsafeBytes { raw in
+            String(decoding: raw.prefix(count), as: UTF8.self)
+        }
+    }
+
     private func classifyEntry(_ entry: FileEntry) -> FileTypeInfo {
         let ext = filenameExtension(for: entry)
         if !ext.isEmpty {
             return FileTypeClassifier.classify(filenameExtension: ext)
+        }
+        if entry.isSymlink || entry.kind == .symlink,
+           let target = entry.symlinkTarget {
+            let targetExt = URL(fileURLWithPath: target).pathExtension
+            if !targetExt.isEmpty {
+                return FileTypeClassifier.classify(filenameExtension: targetExt)
+            }
         }
         return FileTypeClassifier.classify(url: URL(fileURLWithPath: entry.fullPath))
     }
