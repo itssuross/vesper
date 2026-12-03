@@ -152,6 +152,7 @@ public enum ExplorerReducer {
             let targets = state.activeTargetPaths
             guard !targets.isEmpty else { return [] }
             state.clipboard = ClipboardState(mode: .copy, paths: targets)
+            state.pendingCutPaths = []
             state.markedPaths.removeAll()
             state.statusMessage = "Yanked \(targets.count) item\(targets.count == 1 ? "" : "s")"
             return [.syncSystemClipboard(targets)]
@@ -160,6 +161,7 @@ public enum ExplorerReducer {
             let targets = state.activeTargetPaths
             guard !targets.isEmpty else { return [] }
             state.clipboard = ClipboardState(mode: .cut, paths: targets)
+            state.pendingCutPaths = []
             state.markedPaths.removeAll()
             state.statusMessage = "Cut \(targets.count) item\(targets.count == 1 ? "" : "s")"
             return [.syncSystemClipboard(targets)]
@@ -170,8 +172,15 @@ public enum ExplorerReducer {
             case .copy:
                 return [.copyPaths(clipboard.paths, destinationDirectory: state.currentPath)]
             case .cut:
-                state.clipboard = nil
-                return [.movePaths(clipboard.paths, destinationDirectory: state.currentPath)]
+                let movablePaths = clipboard.paths.filter {
+                    ExplorerState.parentDirectory(of: $0) != state.currentPath
+                }
+                guard !movablePaths.isEmpty else {
+                    state.statusMessage = "Items already in current directory"
+                    return []
+                }
+                state.pendingCutPaths = movablePaths
+                return [.movePaths(movablePaths, destinationDirectory: state.currentPath)]
             }
 
         case .requestTrash:
@@ -242,6 +251,14 @@ public enum ExplorerReducer {
             return []
 
         case .operationCompleted(let message):
+            if !state.pendingCutPaths.isEmpty {
+                if var clipboard = state.clipboard, clipboard.mode == .cut {
+                    let movedSet = Set(state.pendingCutPaths.map { ExplorerState.normalizePath($0) })
+                    clipboard.paths.removeAll { movedSet.contains(ExplorerState.normalizePath($0)) }
+                    state.clipboard = clipboard.paths.isEmpty ? nil : clipboard
+                }
+                state.pendingCutPaths = []
+            }
             state.statusMessage = message
             var effects: [ExplorerEffect] = [.loadDirectory(state.currentPath)]
             if let parent = state.parentPath {
@@ -250,6 +267,7 @@ public enum ExplorerReducer {
             return effects
 
         case .operationFailed(let message):
+            state.pendingCutPaths = []
             state.statusMessage = message
             return []
 
