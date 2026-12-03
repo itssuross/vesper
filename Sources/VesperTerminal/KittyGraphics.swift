@@ -29,7 +29,7 @@ public enum KittyGraphics {
                 appendDecimal(UInt64(cols), to: &out)
                 appendLiteral(",r=", to: &out)
                 appendDecimal(UInt64(rows), to: &out)
-                appendLiteral(",q=2,m=", to: &out)
+                appendLiteral(",C=1,q=2,m=", to: &out)
                 out.append(more ? 0x31 : 0x30)
                 out.append(0x3B)
             }
@@ -58,7 +58,7 @@ public enum KittyGraphics {
                 appendDecimal(UInt64(cols), to: &out)
                 appendLiteral(",r=", to: &out)
                 appendDecimal(UInt64(rows), to: &out)
-                appendLiteral(",q=2,m=", to: &out)
+                appendLiteral(",C=1,q=2,m=", to: &out)
                 out.append(more ? 0x31 : 0x30)
                 out.append(0x3B)
             }
@@ -91,6 +91,38 @@ public enum KittyGraphics {
         let width = max(1, Int((Double(paneCols) * cellW).rounded()))
         let height = max(1, Int((Double(paneRows) * cellH).rounded()))
         return (width, height)
+    }
+
+    public static func fittedCellSize(
+        imagePixelWidth: Int,
+        imagePixelHeight: Int,
+        paneCols: Int,
+        paneRows: Int,
+        terminalSize: TerminalSize
+    ) -> (cols: Int, rows: Int) {
+        guard paneCols > 0, paneRows > 0 else {
+            return (0, 0)
+        }
+        guard imagePixelWidth > 0, imagePixelHeight > 0 else {
+            return (paneCols, paneRows)
+        }
+
+        let rawCellW = terminalSize.cellWidthPx
+        let rawCellH = terminalSize.cellHeightPx
+        // Fall back to a 1:2 monospace cell aspect ratio when TIOCGWINSZ pixel metrics are absent.
+        let hasPixelMetrics = rawCellW > 0 && rawCellH > 0
+        let cellW = hasPixelMetrics ? rawCellW : 1.0
+        let cellH = hasPixelMetrics ? rawCellH : 2.0
+
+        let panePxW = Double(paneCols) * cellW
+        let panePxH = Double(paneRows) * cellH
+        let imgW = Double(imagePixelWidth)
+        let imgH = Double(imagePixelHeight)
+
+        let scale = min(panePxW / imgW, panePxH / imgH)
+        let fittedCols = min(paneCols, max(1, Int(((imgW * scale) / cellW).rounded())))
+        let fittedRows = min(paneRows, max(1, Int(((imgH * scale) / cellH).rounded())))
+        return (fittedCols, fittedRows)
     }
 
     public static func encodeBase64(_ input: [UInt8]) -> [UInt8] {
