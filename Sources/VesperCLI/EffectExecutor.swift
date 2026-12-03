@@ -494,14 +494,29 @@ public actor EffectExecutor {
             }
 
             let name = ExplorerState.lastPathComponent(of: src) ?? URL(fileURLWithPath: src).lastPathComponent
-            let dst = FileOperations.uniqueDestinationPath(forFileName: name, inDirectory: normalizedDestDir)
-            do {
-                try FileOperations.copyItem(from: src, to: dst)
-                pipeline.invalidate(path: dst)
-                copied += 1
-            } catch {
+            var didCopy = false
+            for _ in 0..<8 {
+                let dst = FileOperations.uniqueDestinationPath(forFileName: name, inDirectory: normalizedDestDir)
+                do {
+                    try FileOperations.copyItem(from: src, to: dst)
+                    pipeline.invalidate(path: dst)
+                    copied += 1
+                    didCopy = true
+                    break
+                } catch let err where err == ErrnoError(EEXIST) {
+                    continue
+                } catch {
+                    pipeline.invalidate(path: normalizedDestDir)
+                    continuation.yield(.action(.operationFailed(message: "Copy failed: \(error.description)")))
+                    if copied > 0 {
+                        continuation.yield(.action(.refresh))
+                    }
+                    return
+                }
+            }
+            if !didCopy {
                 pipeline.invalidate(path: normalizedDestDir)
-                continuation.yield(.action(.operationFailed(message: "Copy failed: \(error.description)")))
+                continuation.yield(.action(.operationFailed(message: "Copy failed: \(ErrnoError(EEXIST).description)")))
                 if copied > 0 {
                     continuation.yield(.action(.refresh))
                 }
@@ -522,6 +537,7 @@ public actor EffectExecutor {
         continuation: AsyncStream<RuntimeEvent>.Continuation
     ) {
         let normalizedDestDir = ExplorerState.normalizePath(destinationDirectory)
+        let canonicalDestDir = FileOperations.canonicalPath(of: normalizedDestDir)
         var moved = 0
         for rawSource in sources {
             let src = ExplorerState.normalizePath(rawSource)
@@ -533,28 +549,49 @@ public actor EffectExecutor {
                 return
             }
 
-            if ExplorerState.parentDirectory(of: src) == normalizedDestDir {
+            if let srcParent = ExplorerState.parentDirectory(of: src),
+               FileOperations.canonicalPath(of: srcParent) == canonicalDestDir {
                 continue
             }
 
             let name = ExplorerState.lastPathComponent(of: src) ?? URL(fileURLWithPath: src).lastPathComponent
-            let dst = FileOperations.uniqueDestinationPath(forFileName: name, inDirectory: normalizedDestDir)
-            do {
-                try FileOperations.moveItem(from: src, to: dst)
-                pipeline.invalidate(path: src)
-                pipeline.invalidate(path: dst)
-                if let srcParent = ExplorerState.parentDirectory(of: src) {
-                    pipeline.invalidate(path: srcParent)
+            var didMove = false
+            for _ in 0..<8 {
+                let dst = FileOperations.uniqueDestinationPath(forFileName: name, inDirectory: normalizedDestDir)
+                do {
+                    try FileOperations.moveItem(from: src, to: dst)
+                    pipeline.invalidate(path: src)
+                    pipeline.invalidate(path: dst)
+                    if let srcParent = ExplorerState.parentDirectory(of: src) {
+                        pipeline.invalidate(path: srcParent)
+                    }
+                    moved += 1
+                    didMove = true
+                    break
+                } catch let err where err == ErrnoError(EEXIST) {
+                    continue
+                } catch {
+                    pipeline.invalidate(path: normalizedDestDir)
+                    continuation.yield(.action(.operationFailed(message: "Move failed: \(error.description)")))
+                    if moved > 0 {
+                        continuation.yield(.action(.refresh))
+                    }
+                    return
                 }
-                moved += 1
-            } catch {
+            }
+            if !didMove {
                 pipeline.invalidate(path: normalizedDestDir)
-                continuation.yield(.action(.operationFailed(message: "Move failed: \(error.description)")))
+                continuation.yield(.action(.operationFailed(message: "Move failed: \(ErrnoError(EEXIST).description)")))
                 if moved > 0 {
                     continuation.yield(.action(.refresh))
                 }
                 return
             }
+        }
+
+        guard moved > 0 else {
+            continuation.yield(.action(.operationFailed(message: "Items already in destination directory")))
+            return
         }
 
         pipeline.invalidate(path: normalizedDestDir)
@@ -593,9 +630,7 @@ public actor EffectExecutor {
     }
 
     private static func isSameOrDescendant(child: String, ancestor: String) -> Bool {
-        if child == ancestor { return true }
-        if ancestor == "/" { return child.hasPrefix("/") }
-        return child.hasPrefix(ancestor + "/")
+        FileOperations.isSameOrDescendant(child: child, ancestor: ancestor)
     }
 
     private static func isStrictDescendant(child: String, ancestor: String) -> Bool {
