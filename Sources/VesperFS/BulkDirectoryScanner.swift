@@ -171,16 +171,27 @@ public struct BulkDirectoryScanner: ~Copyable {
                     }
                 }
 
-                let isPackage: Bool
-                if kind == .directory, let ext = directoryExtension(for: name) {
-                    isPackage = FileTypeClassifier.isPackageExtension(ext)
-                } else {
-                    isPackage = false
-                }
-
+                var isPackage = false
                 let symlinkTarget: String?
-                if kind == .symlink {
+                var symlinkTargetKind: EntryKind?
+                var isBrokenSymlink = false
+
+                if kind == .directory {
+                    if let ext = directoryExtension(for: name) {
+                        isPackage = FileTypeClassifier.isPackageExtension(ext)
+                    }
+                    symlinkTarget = nil
+                } else if kind == .symlink {
                     symlinkTarget = readSymlinkTarget(dirfd: dirfd, name: name)
+                    let targetInfo = inspectSymlinkTarget(
+                        dirfd: dirfd,
+                        name: name,
+                        fullPath: fullPath,
+                        symlinkTarget: symlinkTarget
+                    )
+                    symlinkTargetKind = targetInfo.targetKind
+                    isBrokenSymlink = targetInfo.isBroken
+                    isPackage = targetInfo.isPackage
                 } else {
                     symlinkTarget = nil
                 }
@@ -196,7 +207,9 @@ public struct BulkDirectoryScanner: ~Copyable {
                     isHidden: isHidden,
                     isSymlink: kind == .symlink,
                     isPackage: isPackage,
-                    symlinkTarget: symlinkTarget
+                    symlinkTarget: symlinkTarget,
+                    symlinkTargetKind: symlinkTargetKind,
+                    isBrokenSymlink: isBrokenSymlink
                 ))
             }
         }
@@ -249,5 +262,83 @@ public struct BulkDirectoryScanner: ~Copyable {
         return linkBuffer.withUnsafeBytes { raw in
             String(decoding: raw.prefix(count), as: UTF8.self)
         }
+    }
+
+    private func inspectSymlinkTarget(
+        dirfd: Int32,
+        name: String,
+        fullPath: String,
+        symlinkTarget: String?
+    ) -> (targetKind: EntryKind?, isPackage: Bool, isBroken: Bool) {
+        var targetStat = stat()
+        var statRC: Int32 = -1
+        while true {
+            statRC = name.withCString { cName in
+                fstatat(dirfd, cName, &targetStat, 0)
+            }
+            if statRC == 0 { break }
+            if errno == EINTR { continue }
+            break
+        }
+
+        guard statRC == 0 else {
+            let err = errno
+            let broken = (err == ENOENT || err == ELOOP || err == ENOTDIR || err == ENAMETOOLONG)
+            return (nil, false, broken)
+        }
+
+        let targetKind = mapStatMode(targetStat.st_mode)
+        guard targetKind == .directory else {
+            return (targetKind, false, false)
+        }
+
+        let targetIsPackage = isSymlinkTargetPackage(
+            fullPath: fullPath,
+            linkName: name,
+            symlinkTarget: symlinkTarget
+        )
+        return (targetKind, targetIsPackage, false)
+    }
+
+    private func mapStatMode(_ mode: mode_t) -> EntryKind {
+        switch mode & S_IFMT {
+        case S_IFREG: return .file
+        case S_IFDIR: return .directory
+        case S_IFLNK: return .symlink
+        case S_IFSOCK: return .socket
+        case S_IFIFO: return .fifo
+        case S_IFBLK: return .blockDevice
+        case S_IFCHR: return .charDevice
+        default: return .unknown
+        }
+    }
+
+    private func isSymlinkTargetPackage(
+        fullPath: String,
+        linkName: String,
+        symlinkTarget: String?
+    ) -> Bool {
+        // SAFETY: realpath(path, nil) returns a malloc-allocated NUL-terminated buffer owned by the caller.
+        if let rawResolved = realpath(fullPath, nil) {
+            defer { free(rawResolved) }
+            let resolvedPath = String(cString: rawResolved)
+            if let resolvedName = ExplorerState.lastPathComponent(of: resolvedPath),
+               let ext = directoryExtension(for: resolvedName) {
+                return FileTypeClassifier.isPackageExtension(ext)
+            }
+            return false
+        }
+
+        if let symlinkTarget,
+           let targetName = ExplorerState.lastPathComponent(of: symlinkTarget),
+           targetName != ".", targetName != "..",
+           let ext = directoryExtension(for: targetName) {
+            return FileTypeClassifier.isPackageExtension(ext)
+        }
+
+        if let ext = directoryExtension(for: linkName) {
+            return FileTypeClassifier.isPackageExtension(ext)
+        }
+        return false
     }
 }
