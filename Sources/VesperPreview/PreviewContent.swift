@@ -51,6 +51,8 @@ public struct PreviewRequest: Sendable, Equatable, Hashable {
     public let maxPixelWidth: Int
     public let maxPixelHeight: Int
     public let allowGraphics: Bool
+    public let showHidden: Bool
+    public let sortOptions: SortOptions
 
     public init(
         entry: FileEntry,
@@ -58,7 +60,9 @@ public struct PreviewRequest: Sendable, Equatable, Hashable {
         maxTextBytes: Int = 65_536,
         maxPixelWidth: Int = 0,
         maxPixelHeight: Int = 0,
-        allowGraphics: Bool = true
+        allowGraphics: Bool = true,
+        showHidden: Bool = false,
+        sortOptions: SortOptions = .default
     ) {
         self.entry = entry
         self.maxTextLines = maxTextLines
@@ -66,6 +70,8 @@ public struct PreviewRequest: Sendable, Equatable, Hashable {
         self.maxPixelWidth = maxPixelWidth
         self.maxPixelHeight = maxPixelHeight
         self.allowGraphics = allowGraphics
+        self.showHidden = showHidden
+        self.sortOptions = sortOptions
     }
 }
 
