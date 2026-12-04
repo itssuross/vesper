@@ -6,26 +6,38 @@ public struct PreviewCacheKey: Sendable, Hashable {
     public let size: Int64
     public let modifiedSeconds: Int64
     public let modifiedNanoseconds: Int32
+    public let maxTextLines: Int
+    public let maxTextBytes: Int
     public let maxPixelWidth: Int
     public let maxPixelHeight: Int
     public let allowGraphics: Bool
+    public let showHidden: Bool
+    public let sortOptions: SortOptions
 
     public init(
         path: String,
         size: Int64,
         modifiedSeconds: Int64,
         modifiedNanoseconds: Int32,
+        maxTextLines: Int = 200,
+        maxTextBytes: Int = 65_536,
         maxPixelWidth: Int,
         maxPixelHeight: Int,
-        allowGraphics: Bool
+        allowGraphics: Bool,
+        showHidden: Bool = false,
+        sortOptions: SortOptions = .default
     ) {
         self.path = path
         self.size = size
         self.modifiedSeconds = modifiedSeconds
         self.modifiedNanoseconds = modifiedNanoseconds
+        self.maxTextLines = maxTextLines
+        self.maxTextBytes = maxTextBytes
         self.maxPixelWidth = maxPixelWidth
         self.maxPixelHeight = maxPixelHeight
         self.allowGraphics = allowGraphics
+        self.showHidden = showHidden
+        self.sortOptions = sortOptions
     }
 
     public init(request: PreviewRequest) {
@@ -33,9 +45,13 @@ public struct PreviewCacheKey: Sendable, Hashable {
         self.size = request.entry.size
         self.modifiedSeconds = request.entry.modifiedSeconds
         self.modifiedNanoseconds = request.entry.modifiedNanoseconds
+        self.maxTextLines = request.maxTextLines
+        self.maxTextBytes = request.maxTextBytes
         self.maxPixelWidth = request.maxPixelWidth
         self.maxPixelHeight = request.maxPixelHeight
         self.allowGraphics = request.allowGraphics
+        self.showHidden = request.showHidden
+        self.sortOptions = request.sortOptions
     }
 }
 
