@@ -23,6 +23,7 @@ public struct ClipboardState: Sendable, Equatable {
 public struct ExplorerState: Sendable, Equatable {
     public var currentPath: String
     public var parentPath: String?
+    public var rawParentEntries: [FileEntry]
     public var parentEntries: [FileEntry]
     public var rawEntries: [FileEntry]
     public var visibleEntries: [FileEntry]
@@ -37,12 +38,14 @@ public struct ExplorerState: Sendable, Equatable {
     public var clipboard: ClipboardState?
     public var pendingCutPaths: [String]
     public var statusMessage: String?
+    public var statusIsError: Bool
     public var terminalCols: Int
     public var terminalRows: Int
     public var shouldQuit: Bool
 
     public init(
         currentPath: String,
+        rawParentEntries: [FileEntry]? = nil,
         parentEntries: [FileEntry] = [],
         rawEntries: [FileEntry] = [],
         visibleEntries: [FileEntry] = [],
@@ -57,6 +60,7 @@ public struct ExplorerState: Sendable, Equatable {
         clipboard: ClipboardState? = nil,
         pendingCutPaths: [String] = [],
         statusMessage: String? = nil,
+        statusIsError: Bool = false,
         terminalCols: Int = 80,
         terminalRows: Int = 24,
         shouldQuit: Bool = false
@@ -64,6 +68,7 @@ public struct ExplorerState: Sendable, Equatable {
         let normalized = Self.normalizePath(currentPath)
         self.currentPath = normalized
         self.parentPath = Self.parentDirectory(of: normalized)
+        self.rawParentEntries = rawParentEntries ?? parentEntries
         self.parentEntries = parentEntries
         self.rawEntries = rawEntries
         self.visibleEntries = visibleEntries
@@ -78,6 +83,7 @@ public struct ExplorerState: Sendable, Equatable {
         self.clipboard = clipboard
         self.pendingCutPaths = pendingCutPaths
         self.statusMessage = statusMessage
+        self.statusIsError = statusIsError
         self.terminalCols = terminalCols
         self.terminalRows = terminalRows
         self.shouldQuit = shouldQuit
