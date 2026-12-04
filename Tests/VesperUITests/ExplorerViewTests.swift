@@ -237,4 +237,132 @@ final class ExplorerViewTests: XCTestCase {
         XCTAssertTrue(diff.contains("ort.txt"))
         XCTAssertFalse(diff.contains("ZZZZ"))
     }
+
+    private func cellString(_ cell: Cell?) -> String {
+        guard let cell, cell.utf8Len > 0 else { return "" }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(Int(cell.utf8Len))
+        for i in 0 ..< Int(cell.utf8Len) {
+            bytes.append(cell.utf8[i])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private func rowString(_ buffer: borrowing ScreenBuffer, y: Int) -> String {
+        var out = ""
+        for x in 0 ..< buffer.cols {
+            out.append(cellString(buffer.cell(x: x, y: y)))
+        }
+        return out
+    }
+
+    func testDirectorySelectionOmitsZeroBytesInStatusBarAndPadsVerticalDividers() {
+        var state = sampleState(mode: .normal, cols: 120, rows: 30)
+        state.selectedIndex = 0 // "Sources" directory
+        state.statusMessage = nil
+
+        var emptyBuffer = ScreenBuffer(cols: 120, rows: 30)
+        let output = ExplorerView.render(
+            into: &emptyBuffer,
+            context: RenderContext(state: state, preview: .empty, theme: .native, icons: .unicode)
+        )
+        let statusLine = rowString(emptyBuffer, y: 29)
+        XCTAssertTrue(statusLine.contains("drwxr-xr-x"))
+        XCTAssertFalse(statusLine.contains("0 B"))
+
+        // Parent and current directory columns reserve 1 blank padding column before vertical dividers.
+        let parentDividerX = output.layout.parent
+        let currentDividerX = output.layout.parent + 1 + output.layout.current
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: parentDividerX, y: 1)), "│")
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: parentDividerX - 1, y: 1)), " ")
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: parentDividerX - 2, y: 1)), "/")
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: currentDividerX, y: 1)), "│")
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: currentDividerX - 1, y: 1)), " ")
+        XCTAssertEqual(cellString(emptyBuffer.cell(x: currentDividerX - 2, y: 1)), "/")
+
+        var countedBuffer = ScreenBuffer(cols: 120, rows: 30)
+        let dirPreview = PreviewPaneModel.directory(entries: [], totalCount: 12)
+        _ = ExplorerView.render(
+            into: &countedBuffer,
+            context: RenderContext(state: state, preview: dirPreview, theme: .native, icons: .unicode)
+        )
+        let countedStatus = rowString(countedBuffer, y: 29)
+        XCTAssertTrue(countedStatus.contains("drwxr-xr-x  12 items"))
+        XCTAssertFalse(countedStatus.contains("0 B"))
+    }
+
+    func testHelpModalDocumentsClearMarksAndTrashModalShowsCrossDirectoryPathContext() {
+        let helpState = sampleState(mode: .help, cols: 120, rows: 30)
+        let (helpANSI, _) = renderANSI(
+            cols: 120,
+            rows: 30,
+            context: RenderContext(state: helpState, preview: .empty)
+        )
+        XCTAssertTrue(helpANSI.contains("u / Esc"))
+        XCTAssertTrue(helpANSI.contains("Clear marks"))
+
+        let mixedTargets = [
+            "/Users/dev/dirA/secret.txt",
+            "/Users/dev/vesper/README.md",
+        ]
+        let trashState = sampleState(mode: .confirmTrash(paths: mixedTargets), cols: 120, rows: 30)
+        let (trashANSI, _) = renderANSI(
+            cols: 120,
+            rows: 30,
+            context: RenderContext(state: trashState, preview: .empty, homeDirectory: "/Users/dev")
+        )
+        XCTAssertTrue(trashANSI.contains("~/dirA/secret.txt"))
+        XCTAssertTrue(trashANSI.contains("• README.md"))
+    }
+
+    func testStatusBarErrorUsesStatusErrorStyleAndPrioritizesErrorOnNarrowScreens() {
+        let errorText = "Copy failed: Permission denied"
+        var narrowState = sampleState(mode: .normal, cols: 45, rows: 20)
+        narrowState.clipboard = nil
+        narrowState.statusMessage = errorText
+        narrowState.statusIsError = true
+
+        let theme = Theme.tokyoNight
+        var narrowBuffer = ScreenBuffer(cols: 45, rows: 20)
+        _ = ExplorerView.render(
+            into: &narrowBuffer,
+            context: RenderContext(state: narrowState, preview: .empty, theme: theme, icons: .unicode)
+        )
+
+        let narrowStatus = rowString(narrowBuffer, y: 19)
+        XCTAssertTrue(narrowStatus.contains(errorText))
+        XCTAssertFalse(narrowStatus.contains("-rw-r--r--"))
+
+        let errorStart = 1 // pad = 1 for cols >= 12
+        for offset in 0 ..< errorText.count {
+            let cell = narrowBuffer.cell(x: errorStart + offset, y: 19)
+            XCTAssertEqual(cell?.foreground, theme.statusError.fg)
+            XCTAssertEqual(cell?.background, theme.statusError.bg)
+            XCTAssertEqual(cell?.attributes, theme.statusError.attrs)
+        }
+
+        var wideState = sampleState(mode: .normal, cols: 120, rows: 30)
+        wideState.statusMessage = errorText
+        wideState.statusIsError = true
+
+        var wideBuffer = ScreenBuffer(cols: 120, rows: 30)
+        _ = ExplorerView.render(
+            into: &wideBuffer,
+            context: RenderContext(state: wideState, preview: .empty, theme: theme, icons: .unicode)
+        )
+        let wideStatus = rowString(wideBuffer, y: 29)
+        XCTAssertTrue(wideStatus.contains("-rw-r--r-- 2.0 K"))
+        XCTAssertTrue(wideStatus.contains(errorText))
+
+        let permsCell = wideBuffer.cell(x: 1, y: 29)
+        XCTAssertEqual(permsCell?.foreground, theme.statusBar.fg)
+        if let errRange = wideStatus.range(of: errorText) {
+            let errCol = wideStatus.distance(from: wideStatus.startIndex, to: errRange.lowerBound)
+            let errCell = wideBuffer.cell(x: errCol, y: 29)
+            XCTAssertEqual(errCell?.foreground, theme.statusError.fg)
+            XCTAssertEqual(errCell?.attributes, theme.statusError.attrs)
+        } else {
+            XCTFail("Expected wide status bar to include error message")
+        }
+    }
 }
