@@ -28,10 +28,10 @@ public final class PreviewPipeline: Sendable {
         }
 
         if entry.isNavigableDirectory {
-            return loadDirectory(entry: entry, cacheKey: key)
+            return loadDirectory(entry: entry, request: request, cacheKey: key)
         }
 
-        if let symlinkResult = loadSymlinkIfNeeded(entry: entry, cacheKey: key) {
+        if let symlinkResult = loadSymlinkIfNeeded(entry: entry, request: request, cacheKey: key) {
             return symlinkResult
         }
 
@@ -138,10 +138,14 @@ public final class PreviewPipeline: Sendable {
         cache.removeAll()
     }
 
-    private func loadDirectory(entry: FileEntry, cacheKey: PreviewCacheKey) -> PreviewResult {
+    private func loadDirectory(
+        entry: FileEntry,
+        request: PreviewRequest,
+        cacheKey: PreviewCacheKey
+    ) -> PreviewResult {
         do {
             let scanned = try BulkDirectoryScanner.scan(path: entry.fullPath)
-            let sorted = SortOptions.default.apply(to: scanned, showHidden: false)
+            let sorted = request.sortOptions.apply(to: scanned, showHidden: request.showHidden)
             let capped = Array(sorted.prefix(maxDirectoryEntries))
             let result = PreviewResult(
                 path: entry.fullPath,
@@ -161,6 +165,7 @@ public final class PreviewPipeline: Sendable {
 
     private func loadSymlinkIfNeeded(
         entry: FileEntry,
+        request: PreviewRequest,
         cacheKey: PreviewCacheKey
     ) -> PreviewResult? {
         guard entry.isSymlink || entry.kind == .symlink else { return nil }
@@ -210,7 +215,7 @@ public final class PreviewPipeline: Sendable {
             if entry.isPackage {
                 return nil
             }
-            return loadDirectory(entry: entry, cacheKey: cacheKey)
+            return loadDirectory(entry: entry, request: request, cacheKey: cacheKey)
         case S_IFREG:
             return nil
         case S_IFSOCK:
