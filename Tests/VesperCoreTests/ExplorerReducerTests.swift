@@ -93,7 +93,7 @@ final class ExplorerReducerTests: XCTestCase {
         let enterEffects = ExplorerReducer.reduce(state: &state, action: .enterSelected)
         XCTAssertEqual(state.currentPath, "/work/beta")
         XCTAssertEqual(state.parentPath, "/work")
-        XCTAssertEqual(enterEffects, [.loadDirectory("/work/beta"), .loadParent("/work")])
+        XCTAssertEqual(enterEffects, [.loadDirectory("/work/beta"), .loadParent("/work"), .loadPreview(nil)])
 
         _ = ExplorerReducer.reduce(state: &state, action: .directoryLoaded(path: "/work/beta", entries: betaEntries))
         _ = ExplorerReducer.reduce(state: &state, action: .moveSelection(2)) // select "two.txt" (sorted: one, three, two)
@@ -102,7 +102,7 @@ final class ExplorerReducerTests: XCTestCase {
 
         let parentEffects = ExplorerReducer.reduce(state: &state, action: .goToParent)
         XCTAssertEqual(state.currentPath, "/work")
-        XCTAssertEqual(parentEffects, [.loadDirectory("/work"), .loadParent("/")])
+        XCTAssertEqual(parentEffects, [.loadDirectory("/work"), .loadParent("/"), .loadPreview(nil)])
 
         _ = ExplorerReducer.reduce(state: &state, action: .directoryLoaded(path: "/work", entries: rootEntries))
         XCTAssertEqual(state.selectedEntry?.name, "beta")
@@ -133,19 +133,14 @@ final class ExplorerReducerTests: XCTestCase {
         XCTAssertEqual(staleParent, [])
         XCTAssertTrue(state.parentEntries.isEmpty)
 
-        let stalePreview = ExplorerReducer.reduce(
+        let staleFailure = ExplorerReducer.reduce(
             state: &state,
-            action: .previewDirectoryLoaded(path: "/work/other", entries: [makeEntry("y", in: "/work/other")])
+            action: .directoryLoadFailed(path: "/other", message: "Permission denied")
         )
-        XCTAssertEqual(stalePreview, [])
-        XCTAssertTrue(state.previewEntries.isEmpty)
-
-        let validPreview = ExplorerReducer.reduce(
-            state: &state,
-            action: .previewDirectoryLoaded(path: "/work/sub", entries: [makeEntry("child.txt", in: "/work/sub")])
-        )
-        XCTAssertEqual(validPreview, [])
-        XCTAssertEqual(state.previewEntries.map(\.name), ["child.txt"])
+        XCTAssertEqual(staleFailure, [])
+        XCTAssertEqual(state.visibleEntries.map(\.name), ["sub", "a.txt"])
+        XCTAssertNil(state.statusMessage)
+        XCTAssertFalse(state.statusIsError)
     }
 
     func testFilterUpdateConfirmAndCancelRestoration() {
@@ -334,7 +329,7 @@ final class ExplorerReducerTests: XCTestCase {
         let enterDirLink = ExplorerReducer.reduce(state: &state, action: .enterSelected)
         XCTAssertEqual(state.currentPath, "/tmp")
         XCTAssertEqual(state.parentPath, "/")
-        XCTAssertEqual(enterDirLink, [.loadDirectory("/tmp"), .loadParent("/")])
+        XCTAssertEqual(enterDirLink, [.loadDirectory("/tmp"), .loadParent("/"), .loadPreview(nil)])
 
         var appState = loadedState(path: "/", entries: [appSymlink])
         let enterAppLink = ExplorerReducer.reduce(state: &appState, action: .enterSelected)
@@ -345,5 +340,116 @@ final class ExplorerReducerTests: XCTestCase {
         let enterFileLink = ExplorerReducer.reduce(state: &fileState, action: .enterSelected)
         XCTAssertEqual(fileState.currentPath, "/")
         XCTAssertEqual(enterFileLink, [.openFile("/notes-link")])
+    }
+
+    func testJumpToPathEmitsLoadPreviewNilAndClearsErrorState() {
+        var state = loadedState(path: "/work", entries: [makeEntry("a.txt")])
+        state.statusMessage = "Copy failed"
+        state.statusIsError = true
+
+        let jumpEffects = ExplorerReducer.reduce(state: &state, action: .jumpToPath("/"))
+        XCTAssertEqual(jumpEffects, [.loadDirectory("/"), .loadPreview(nil)])
+        XCTAssertTrue(state.rawEntries.isEmpty)
+        XCTAssertTrue(state.visibleEntries.isEmpty)
+        XCTAssertNil(state.statusMessage)
+        XCTAssertFalse(state.statusIsError)
+    }
+
+    func testViewAndSortTogglesSynchronizeParentEntries() {
+        let parentRaw = [
+            makeEntry(".config", in: "/Users/dev", kind: .directory, size: 0, isHidden: true),
+            makeEntry("alpha.txt", in: "/Users/dev", kind: .file, size: 300),
+            makeEntry("beta.txt", in: "/Users/dev", kind: .file, size: 100),
+        ]
+        let childRaw = [
+            makeEntry(".env", in: "/Users/dev/.config", kind: .file, size: 10, isHidden: true),
+            makeEntry("big.toml", in: "/Users/dev/.config", kind: .file, size: 500),
+            makeEntry("small.toml", in: "/Users/dev/.config", kind: .file, size: 50),
+        ]
+
+        var state = ExplorerState(currentPath: "/Users/dev/.config")
+        _ = ExplorerReducer.reduce(state: &state, action: .parentLoaded(path: "/Users/dev", entries: parentRaw))
+        _ = ExplorerReducer.reduce(state: &state, action: .directoryLoaded(path: "/Users/dev/.config", entries: childRaw))
+
+        XCTAssertEqual(state.parentEntries.map(\.name), ["alpha.txt", "beta.txt"])
+        XCTAssertEqual(state.visibleEntries.map(\.name), ["big.toml", "small.toml"])
+
+        _ = ExplorerReducer.reduce(state: &state, action: .toggleHidden)
+        XCTAssertTrue(state.showHidden)
+        XCTAssertEqual(state.parentEntries.map(\.name), [".config", "alpha.txt", "beta.txt"])
+        XCTAssertEqual(state.visibleEntries.map(\.name), [".env", "big.toml", "small.toml"])
+
+        _ = ExplorerReducer.reduce(state: &state, action: .cycleSortKey) // .size ascending
+        XCTAssertEqual(state.sortOptions.key, .size)
+        XCTAssertEqual(state.parentEntries.map(\.name), [".config", "beta.txt", "alpha.txt"])
+        XCTAssertEqual(state.visibleEntries.map(\.name), [".env", "small.toml", "big.toml"])
+
+        _ = ExplorerReducer.reduce(state: &state, action: .toggleSortDirection) // .size descending
+        XCTAssertFalse(state.sortOptions.ascending)
+        XCTAssertEqual(state.parentEntries.map(\.name), [".config", "alpha.txt", "beta.txt"])
+        XCTAssertEqual(state.visibleEntries.map(\.name), ["big.toml", "small.toml", ".env"])
+    }
+
+    func testClearMarksAndEscapeInNormalModeClearCrossDirectoryMarks() {
+        var state = loadedState(
+            path: "/dirA",
+            entries: [makeEntry("one.txt", in: "/dirA"), makeEntry("two.txt", in: "/dirA")]
+        )
+        _ = ExplorerReducer.reduce(state: &state, action: .toggleMark)
+        _ = ExplorerReducer.reduce(state: &state, action: .jumpToPath("/dirB"))
+        _ = ExplorerReducer.reduce(state: &state, action: .directoryLoaded(path: "/dirB", entries: [makeEntry("b.txt", in: "/dirB")]))
+        XCTAssertEqual(state.markedPaths, ["/dirA/one.txt"])
+
+        _ = ExplorerReducer.reduce(state: &state, action: .clearMarks)
+        XCTAssertTrue(state.markedPaths.isEmpty)
+
+        state.markedPaths = ["/dirA/one.txt", "/dirA/two.txt"]
+        state.statusMessage = "Move failed"
+        state.statusIsError = true
+
+        // Esc in a modal dismisses only the modal without clearing marks.
+        _ = ExplorerReducer.reduce(state: &state, action: .openHelp)
+        _ = ExplorerReducer.reduce(state: &state, action: .dismissModal)
+        XCTAssertEqual(state.mode, .normal)
+        XCTAssertEqual(state.markedPaths.count, 2)
+
+        // Esc in normal mode clears both status message and cross-directory marks.
+        let escEffects = ExplorerReducer.reduce(state: &state, action: .dismissModal)
+        XCTAssertEqual(escEffects, [])
+        XCTAssertTrue(state.markedPaths.isEmpty)
+        XCTAssertNil(state.statusMessage)
+        XCTAssertFalse(state.statusIsError)
+    }
+
+    func testDirectoryLoadFailedClearsStaleEntriesAndSetsErrorSeverity() {
+        let entries = [
+            makeEntry("a.txt", in: "/work"),
+            makeEntry("b.txt", in: "/work"),
+            makeEntry("c.txt", in: "/work"),
+        ]
+        var state = loadedState(path: "/work", entries: entries, rows: 4)
+        _ = ExplorerReducer.reduce(state: &state, action: .moveSelection(2))
+        XCTAssertEqual(state.selectedIndex, 2)
+        XCTAssertGreaterThan(state.scrollOffset, 0)
+
+        let failEffects = ExplorerReducer.reduce(
+            state: &state,
+            action: .directoryLoadFailed(path: "/work", message: "Permission denied")
+        )
+        XCTAssertEqual(failEffects, [.loadPreview(nil)])
+        XCTAssertTrue(state.rawEntries.isEmpty)
+        XCTAssertTrue(state.visibleEntries.isEmpty)
+        XCTAssertEqual(state.selectedIndex, 0)
+        XCTAssertEqual(state.scrollOffset, 0)
+        XCTAssertEqual(state.statusMessage, "Permission denied")
+        XCTAssertTrue(state.statusIsError)
+
+        _ = ExplorerReducer.reduce(state: &state, action: .operationFailed(message: "Copy failed"))
+        XCTAssertEqual(state.statusMessage, "Copy failed")
+        XCTAssertTrue(state.statusIsError)
+
+        _ = ExplorerReducer.reduce(state: &state, action: .operationCompleted(message: "Copied 1 item"))
+        XCTAssertEqual(state.statusMessage, "Copied 1 item")
+        XCTAssertFalse(state.statusIsError)
     }
 }
