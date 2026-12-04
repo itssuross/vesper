@@ -11,6 +11,7 @@ public enum ModalRenderer {
         (".", "Toggle hidden files"),
         ("s / S", "Cycle sort / reverse"),
         ("Space", "Toggle mark"),
+        ("u / Esc", "Clear marks"),
         ("yy / dd / p", "Copy / cut / paste"),
         ("D", "Move to Trash"),
         ("o / O", "Open / reveal in Finder"),
@@ -111,16 +112,24 @@ public enum ModalRenderer {
     public static func renderConfirmTrashModal(
         buffer: inout ScreenBuffer,
         paths: [String],
+        currentPath: String? = nil,
+        homeDirectory: String? = nil,
         theme: Theme
     ) {
         guard buffer.cols >= 4, buffer.rows >= 3 else { return }
+
+        let normalizedCurrent = currentPath.map { ExplorerState.normalizePath($0) }
+        let hasExternalTarget = normalizedCurrent != nil && paths.contains { raw in
+            let normalized = ExplorerState.normalizePath(raw)
+            return ExplorerState.parentDirectory(of: normalized) != normalizedCurrent
+        }
 
         let maxPreviewItems = 5
         let shownPaths = Array(paths.prefix(maxPreviewItems))
         let overflowCount = max(0, paths.count - shownPaths.count)
         let itemRows = shownPaths.count + (overflowCount > 0 ? 1 : 0)
 
-        let desiredWidth = 52
+        let desiredWidth = hasExternalTarget ? 64 : 52
         // Top border + header + blank + items + blank + prompt + bottom border.
         let desiredHeight = max(7, itemRows + 6)
         let rect = centeredRect(
@@ -179,8 +188,22 @@ public enum ModalRenderer {
         var y = listStartY
         for path in shownPaths {
             guard y < listEndY else { break }
-            let basename = ExplorerState.lastPathComponent(of: path) ?? path
-            let line = DisplayWidth.truncate("• \(basename)", maxColumns: innerWidth)
+            let normalized = ExplorerState.normalizePath(path)
+            let isExternal = normalizedCurrent != nil
+                && ExplorerState.parentDirectory(of: normalized) != normalizedCurrent
+            let line: String
+            if isExternal {
+                let abbreviated = Formatting.abbreviateHomePath(
+                    normalized,
+                    homeDirectory: homeDirectory
+                )
+                let labelBudget = max(0, innerWidth - 2)
+                let fitted = Formatting.middleTruncate(abbreviated, maxColumns: labelBudget)
+                line = DisplayWidth.truncate("• \(fitted)", maxColumns: innerWidth)
+            } else {
+                let basename = ExplorerState.lastPathComponent(of: normalized) ?? path
+                line = DisplayWidth.truncate("• \(basename)", maxColumns: innerWidth)
+            }
             buffer.writeString(
                 x: innerX,
                 y: y,
