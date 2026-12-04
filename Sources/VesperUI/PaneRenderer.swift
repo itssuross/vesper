@@ -209,6 +209,9 @@ public enum PaneRenderer {
                 }
             }
 
+            let rightPad = clamped.width >= 8 ? 1 : 0
+            let contentEnd = rowEnd - rightPad
+
             let rightLabel: String?
             if entry.isNavigableDirectory {
                 rightLabel = "/"
@@ -218,13 +221,13 @@ public enum PaneRenderer {
                 rightLabel = nil
             }
 
-            var nameEnd = rowEnd
+            var nameEnd = contentEnd
             if let label = rightLabel {
                 let labelWidth = DisplayWidth.displayWidth(of: label)
                 let minNameCols = 6
                 // Reserve right-side metadata only when the entry name still has readable room.
-                if (rowEnd - cursorX) >= (labelWidth + 1 + minNameCols) {
-                    let labelX = rowEnd - labelWidth
+                if (contentEnd - cursorX) >= (labelWidth + 1 + minNameCols) {
+                    let labelX = contentEnd - labelWidth
                     let labelStyle = isSelected ? rowStyle : theme.previewMuted
                     buffer.writeString(
                         x: labelX,
