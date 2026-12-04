@@ -26,6 +26,20 @@ public enum RuntimeEvent: Sendable {
     case action(ExplorerAction)
     case previewLoaded(path: String, modifiedSeconds: Int64, size: Int64, result: PreviewResult)
     case directoryChanged(path: String)
+
+    public var previewPayload: PreviewLoadedPayload? {
+        guard case .previewLoaded(let path, let modifiedSeconds, let size, let result) = self else {
+            return nil
+        }
+        return PreviewLoadedPayload(
+            generation: 0,
+            path: path,
+            modifiedSeconds: modifiedSeconds,
+            modifiedNanoseconds: 0,
+            size: size,
+            result: result
+        )
+    }
 }
 
 private final class DirectoryChangeStore: Sendable {
@@ -92,6 +106,7 @@ public actor EffectExecutor {
     private var directoryTask: Task<Void, Never>?
     private var parentTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
+    private var previewGeneration: UInt64 = 0
     private var watcherTask: Task<Void, Never>?
     private var watchedPath: String?
     private var operationTasks: [UUID: Task<Void, Never>] = [:]
@@ -109,21 +124,34 @@ public actor EffectExecutor {
         self.watchDebounce = watchDebounce
     }
 
+    @discardableResult
     public func execute(
         _ effects: [ExplorerEffect],
         terminalSize: TerminalSize,
-        previewRect: PaneRect?
-    ) {
+        previewRect: PaneRect?,
+        showHidden: Bool = false,
+        sortOptions: SortOptions = .default
+    ) -> UInt64 {
         for effect in effects {
-            execute(effect, terminalSize: terminalSize, previewRect: previewRect)
+            execute(
+                effect,
+                terminalSize: terminalSize,
+                previewRect: previewRect,
+                showHidden: showHidden,
+                sortOptions: sortOptions
+            )
         }
+        return previewGeneration
     }
 
+    @discardableResult
     public func execute(
         _ effect: ExplorerEffect,
         terminalSize: TerminalSize,
-        previewRect: PaneRect?
-    ) {
+        previewRect: PaneRect?,
+        showHidden: Bool = false,
+        sortOptions: SortOptions = .default
+    ) -> UInt64 {
         switch effect {
         case .loadDirectory(let path):
             startDirectoryLoad(path: path)
@@ -132,7 +160,13 @@ public actor EffectExecutor {
             startParentLoad(path: path)
 
         case .loadPreview(let entry):
-            startPreviewLoad(entry: entry, terminalSize: terminalSize, previewRect: previewRect)
+            startPreviewLoad(
+                entry: entry,
+                terminalSize: terminalSize,
+                previewRect: previewRect,
+                showHidden: showHidden,
+                sortOptions: sortOptions
+            )
 
         case .copyPaths(let sources, destinationDirectory: let destination):
             startFileOperation { pipeline, continuation in
@@ -184,6 +218,7 @@ public actor EffectExecutor {
                 DesktopIntegration.copyFileURLsToPasteboard(urls)
             }
         }
+        return previewGeneration
     }
 
     public func watchDirectory(_ rawPath: String) {
@@ -344,6 +379,7 @@ public actor EffectExecutor {
         directoryTask = nil
         parentTask?.cancel()
         parentTask = nil
+        previewGeneration &+= 1
         previewTask?.cancel()
         previewTask = nil
         stopWatching()
@@ -408,38 +444,34 @@ public actor EffectExecutor {
         }
     }
 
+    private func isCurrentPreviewGeneration(_ generation: UInt64) -> Bool {
+        previewGeneration == generation
+    }
+
     private func startPreviewLoad(
         entry: FileEntry?,
         terminalSize: TerminalSize,
-        previewRect: PaneRect?
+        previewRect: PaneRect?,
+        showHidden: Bool,
+        sortOptions: SortOptions
     ) {
+        previewGeneration &+= 1
+        let generation = previewGeneration
         previewTask?.cancel()
         guard let entry else {
             previewTask = nil
             return
         }
 
-        let effectiveRect = previewRect ?? Self.defaultPreviewImageRect(for: terminalSize)
-        let pixelSize: (width: Int, height: Int)
-        let maxTextLines: Int
-        if let rect = effectiveRect, !rect.isEmpty {
-            pixelSize = KittyGraphics.targetPixelSize(
-                paneCols: rect.width,
-                paneRows: rect.height,
-                terminalSize: terminalSize
-            )
-            maxTextLines = max(40, min(250, rect.height + 16))
-        } else {
-            pixelSize = (0, 0)
-            maxTextLines = max(40, min(250, Int(terminalSize.rows)))
-        }
-
+        let geometry = PreviewGeometry(terminalSize: terminalSize, previewRect: previewRect)
         let request = PreviewRequest(
             entry: entry,
-            maxTextLines: maxTextLines,
-            maxPixelWidth: pixelSize.width,
-            maxPixelHeight: pixelSize.height,
-            allowGraphics: allowGraphics
+            maxTextLines: geometry.maxTextLines,
+            maxPixelWidth: geometry.pixelWidth,
+            maxPixelHeight: geometry.pixelHeight,
+            allowGraphics: allowGraphics,
+            showHidden: showHidden,
+            sortOptions: sortOptions
         )
 
         let pipeline = self.previewPipeline
@@ -447,6 +479,7 @@ public actor EffectExecutor {
         previewTask = Task.detached(priority: .userInitiated) {
             let result = await pipeline.load(request)
             guard !Task.isCancelled else { return }
+            guard await self.isCurrentPreviewGeneration(generation) else { return }
             continuation.yield(
                 .previewLoaded(
                     path: entry.fullPath,
