@@ -24,18 +24,32 @@ public enum RuntimeEvent: Sendable {
     case terminal(TerminalEvent)
     case escapeTimeout
     case action(ExplorerAction)
-    case previewLoaded(path: String, modifiedSeconds: Int64, size: Int64, result: PreviewResult)
+    case previewLoaded(
+        generation: UInt64,
+        path: String,
+        modifiedSeconds: Int64,
+        modifiedNanoseconds: Int32,
+        size: Int64,
+        result: PreviewResult
+    )
     case directoryChanged(path: String)
 
     public var previewPayload: PreviewLoadedPayload? {
-        guard case .previewLoaded(let path, let modifiedSeconds, let size, let result) = self else {
+        guard case .previewLoaded(
+            let generation,
+            let path,
+            let modifiedSeconds,
+            let modifiedNanoseconds,
+            let size,
+            let result
+        ) = self else {
             return nil
         }
         return PreviewLoadedPayload(
-            generation: 0,
+            generation: generation,
             path: path,
             modifiedSeconds: modifiedSeconds,
-            modifiedNanoseconds: 0,
+            modifiedNanoseconds: modifiedNanoseconds,
             size: size,
             result: result
         )
@@ -482,8 +496,10 @@ public actor EffectExecutor {
             guard await self.isCurrentPreviewGeneration(generation) else { return }
             continuation.yield(
                 .previewLoaded(
+                    generation: generation,
                     path: entry.fullPath,
                     modifiedSeconds: entry.modifiedSeconds,
+                    modifiedNanoseconds: entry.modifiedNanoseconds,
                     size: entry.size,
                     result: result
                 )
