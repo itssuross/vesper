@@ -69,6 +69,7 @@ vesper [options] [path]
 | `.` | Toggle hidden files |
 | `s` / `S` | Cycle sort key / toggle sort direction |
 | `Space` | Toggle mark on selected entry |
+| `u` / `Esc` | Clear all marks (and dismiss status message) |
 | `yy` / `dd` / `p` | Yank (copy) / cut / paste (APFS `clonefile` CoW) |
 | `D` / `Delete` | Move selected or marked items to macOS Trash (with confirmation) |
 | `o` / `O` | Open with default app / reveal in Finder |
