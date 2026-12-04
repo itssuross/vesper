@@ -158,9 +158,9 @@ public enum AppRuntime {
         var screenBuffer = ScreenBuffer(cols: state.terminalCols, rows: state.terminalRows)
         var translator = InputTranslator()
         var imageLayer = KittyImageLayerState()
-        var currentPreviewModel: PreviewPaneModel = .empty
-        var currentPreviewImage: ActiveImagePayload?
-        var displayedPreviewPath: String?
+        var previewSession = PreviewSessionState(
+            lastGeometry: PreviewGeometry(terminalSize: terminalSize)
+        )
         var lastRenderOutput: RenderOutput?
 
         let (eventStream, eventContinuation) = AsyncStream<RuntimeEvent>.makeStream(
@@ -210,7 +210,7 @@ public enum AppRuntime {
 
             let context = RenderContext(
                 state: state,
-                preview: currentPreviewModel,
+                preview: previewSession.model,
                 theme: theme,
                 icons: icons,
                 homeDirectory: homeDirectory,
@@ -220,7 +220,7 @@ public enum AppRuntime {
             lastRenderOutput = output
 
             // Clear any Kitty image before painting text cells when the image layer is being hidden or suppressed by a modal.
-            if !graphicsEnabled || currentPreviewImage == nil || output.imagePlacement == nil {
+            if !graphicsEnabled || previewSession.image == nil || output.imagePlacement == nil {
                 let clearBytes = imageLayer.clearSequence()
                 if !clearBytes.isEmpty {
                     Self.writeAll(fd: session.outputFD, bytes: clearBytes)
@@ -230,7 +230,7 @@ public enum AppRuntime {
             screenBuffer.flush(fd: session.outputFD, capabilities: effectiveCapabilities)
 
             let imageBytes = imageLayer.update(
-                candidate: currentPreviewImage,
+                candidate: previewSession.image,
                 placement: output.imagePlacement,
                 terminalSize: terminalSize,
                 graphicsEnabled: graphicsEnabled
@@ -246,17 +246,7 @@ public enum AppRuntime {
 
             for effect in effects {
                 if case .loadPreview(let entry) = effect {
-                    if let entry {
-                        if displayedPreviewPath != entry.fullPath {
-                            displayedPreviewPath = entry.fullPath
-                            currentPreviewModel = .loading
-                            currentPreviewImage = nil
-                        }
-                    } else {
-                        displayedPreviewPath = nil
-                        currentPreviewModel = .empty
-                        currentPreviewImage = nil
-                    }
+                    previewSession.prepareLoad(for: entry, terminalSize: terminalSize)
                 }
             }
 
@@ -265,10 +255,12 @@ public enum AppRuntime {
             }
 
             if !effects.isEmpty {
-                await executor.execute(
+                previewSession.activeGeneration = await executor.execute(
                     effects,
                     terminalSize: terminalSize,
-                    previewRect: currentPreviewRect()
+                    previewRect: currentPreviewRect(),
+                    showHidden: state.showHidden,
+                    sortOptions: state.sortOptions
                 )
             }
         }
@@ -290,8 +282,13 @@ public enum AppRuntime {
                 case .resize(let newSize):
                     terminalSize = newSize
                     screenBuffer.resize(cols: Int(newSize.cols), rows: Int(newSize.rows))
+                    lastRenderOutput = nil
                     await dispatch(.terminalResized(cols: Int(newSize.cols), rows: Int(newSize.rows)))
-                    if currentPreviewImage != nil, let selected = state.selectedEntry {
+                    let shouldReloadPreview = previewSession.handleResize(
+                        to: newSize,
+                        selectedEntry: state.selectedEntry
+                    )
+                    if shouldReloadPreview, let selected = state.selectedEntry {
                         if session.isActive {
                             let clearBytes = imageLayer.clearSequence()
                             if !clearBytes.isEmpty {
@@ -300,12 +297,12 @@ public enum AppRuntime {
                         } else {
                             imageLayer.reset()
                         }
-                        currentPreviewImage = nil
-                        lastRenderOutput = nil
-                        await executor.execute(
+                        previewSession.activeGeneration = await executor.execute(
                             .loadPreview(selected),
                             terminalSize: terminalSize,
-                            previewRect: EffectExecutor.defaultPreviewImageRect(for: terminalSize)
+                            previewRect: nil,
+                            showHidden: state.showHidden,
+                            sortOptions: state.sortOptions
                         )
                     }
 
@@ -375,30 +372,11 @@ public enum AppRuntime {
             case .action(let action):
                 await dispatch(action)
 
-            case .previewLoaded(let path, let modifiedSeconds, let size, let result):
-                guard let selected = state.selectedEntry,
-                      ExplorerState.normalizePath(path) == ExplorerState.normalizePath(selected.fullPath) else {
+            case .previewLoaded:
+                guard let payload = event.previewPayload else {
                     continue
                 }
-                let adapted = PreviewAdapter.adapt(result, entryKind: selected.kind)
-                displayedPreviewPath = selected.fullPath
-                currentPreviewModel = adapted.model
-                if let image = adapted.image {
-                    currentPreviewImage = ActiveImagePayload(
-                        path: selected.fullPath,
-                        modifiedSeconds: modifiedSeconds,
-                        size: size,
-                        image: image
-                    )
-                } else {
-                    currentPreviewImage = nil
-                }
-                if case .directory(let entries, _) = result.content {
-                    _ = ExplorerReducer.reduce(
-                        state: &state,
-                        action: .previewDirectoryLoaded(path: result.path, entries: entries)
-                    )
-                }
+                _ = previewSession.accept(payload, selectedEntry: state.selectedEntry)
 
             case .directoryChanged(let path):
                 guard ExplorerState.normalizePath(path) == state.currentPath else {
