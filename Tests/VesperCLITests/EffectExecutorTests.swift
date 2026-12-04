@@ -1,11 +1,15 @@
+import CoreGraphics
 import CoreServices
 import Foundation
+import ImageIO
 import Synchronization
+import UniformTypeIdentifiers
 import XCTest
 import VesperCLI
 import VesperCore
 import VesperPreview
 import VesperTerminal
+import VesperUI
 
 private final class RuntimeEventCollector: Sendable {
     private let state = Mutex<[RuntimeEvent]>([])
@@ -23,6 +27,28 @@ private final class RuntimeEventCollector: Sendable {
                     let event = list.removeFirst()
                     if case .action(let action) = event {
                         return action
+                    }
+                }
+                return nil
+            }) {
+                return next
+            }
+            if clock.now >= deadline {
+                return nil
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func popPreview(timeout: Duration) async -> PreviewLoadedPayload? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while true {
+            if let next = state.withLock({ list -> PreviewLoadedPayload? in
+                while !list.isEmpty {
+                    let event = list.removeFirst()
+                    if let payload = event.previewPayload {
+                        return payload
                     }
                 }
                 return nil
@@ -401,5 +427,182 @@ final class EffectExecutorTests: XCTestCase {
         await executor.cancelAll()
         consumerTask.cancel()
         continuation.finish()
+    }
+
+    func testRapidResizeTransitionsRestoreImagePreviewAndDiscardSupersededGenerations() async throws {
+        let root = try makeTempDir()
+        let pngURL = root.appendingPathComponent("sample.png")
+        try createTestPNG(at: pngURL, width: 800, height: 600)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: pngURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let entry = FileEntry(
+            name: "sample.png",
+            fullPath: pngURL.path,
+            kind: .file,
+            size: fileSize,
+            modifiedSeconds: 1_700_000_123,
+            modifiedNanoseconds: 777
+        )
+
+        let (stream, continuation) = AsyncStream<RuntimeEvent>.makeStream(bufferingPolicy: .unbounded)
+        let collector = RuntimeEventCollector()
+        let consumerTask = Task {
+            for await event in stream {
+                collector.append(event)
+            }
+        }
+        let executor = EffectExecutor(
+            continuation: continuation,
+            capabilities: .ghostty
+        )
+        defer {
+            consumerTask.cancel()
+            continuation.finish()
+        }
+
+        let wideStart = TerminalSize(rows: 30, cols: 120, xPixel: 1200, yPixel: 600)
+        let narrow = TerminalSize(rows: 24, cols: 35, xPixel: 350, yPixel: 480)
+        let intermediate = TerminalSize(rows: 26, cols: 90, xPixel: 900, yPixel: 520)
+        let wideFinal = TerminalSize(rows: 40, cols: 160, xPixel: 1600, yPixel: 800)
+
+        var session = PreviewSessionState(lastGeometry: PreviewGeometry(terminalSize: wideStart))
+        session.prepareLoad(for: entry, terminalSize: wideStart)
+        session.activeGeneration = await executor.execute(
+            .loadPreview(entry),
+            terminalSize: wideStart,
+            previewRect: nil
+        )
+
+        let rawInitial = await collector.popPreview(timeout: .seconds(2))
+        let initialPayload = try XCTUnwrap(rawInitial)
+        XCTAssertTrue(session.accept(initialPayload, selectedEntry: entry))
+        let initialImage = try XCTUnwrap(session.image)
+        XCTAssertGreaterThan(initialImage.image.pixelWidth, 0)
+
+        // Resize narrower than 40 cols collapses the preview pane to metadata-only (image == nil).
+        XCTAssertTrue(session.handleResize(to: narrow, selectedEntry: entry))
+        XCTAssertNil(session.image)
+        session.activeGeneration = await executor.execute(
+            .loadPreview(entry),
+            terminalSize: narrow,
+            previewRect: nil
+        )
+        let rawNarrow = await collector.popPreview(timeout: .seconds(2))
+        let narrowPayload = try XCTUnwrap(rawNarrow)
+        XCTAssertTrue(session.accept(narrowPayload, selectedEntry: entry))
+        XCTAssertNil(session.image)
+        guard case .metadata = session.model else {
+            return XCTFail("Expected metadata-only preview below 40 columns, got \(session.model)")
+        }
+
+        // Rapidly widen back across intermediate -> final dimensions even though session.image is nil.
+        XCTAssertTrue(session.handleResize(to: intermediate, selectedEntry: entry))
+        let intermediateGen = await executor.execute(
+            .loadPreview(entry),
+            terminalSize: intermediate,
+            previewRect: nil
+        )
+        session.activeGeneration = intermediateGen
+
+        XCTAssertTrue(session.handleResize(to: wideFinal, selectedEntry: entry))
+        let finalGen = await executor.execute(
+            .loadPreview(entry),
+            terminalSize: wideFinal,
+            previewRect: nil
+        )
+        session.activeGeneration = finalGen
+        XCTAssertGreaterThan(finalGen, intermediateGen)
+
+        // Even if an earlier generation payload arrives late, PreviewSessionState discards it.
+        XCTAssertFalse(session.accept(initialPayload, selectedEntry: entry))
+        XCTAssertFalse(session.accept(narrowPayload, selectedEntry: entry))
+
+        var acceptedFinal = false
+        for _ in 0..<8 {
+            guard let payload = await collector.popPreview(timeout: .seconds(2)) else { break }
+            if payload.generation < finalGen {
+                XCTAssertFalse(session.accept(payload, selectedEntry: entry))
+            } else {
+                XCTAssertTrue(session.accept(payload, selectedEntry: entry))
+                acceptedFinal = true
+                break
+            }
+        }
+        XCTAssertTrue(acceptedFinal, "Expected final generation preview after rapid resize")
+        let restoredImage = try XCTUnwrap(session.image)
+        let finalGeometry = PreviewGeometry(terminalSize: wideFinal)
+        XCTAssertLessThanOrEqual(restoredImage.image.pixelWidth, finalGeometry.pixelWidth)
+        XCTAssertGreaterThan(restoredImage.image.pixelWidth, initialImage.image.pixelWidth)
+
+        // Emitting .loadPreview(nil) advances generation and clears preview state.
+        session.prepareLoad(for: nil, terminalSize: wideFinal)
+        let clearGen = await executor.execute(.loadPreview(nil), terminalSize: wideFinal, previewRect: nil)
+        session.activeGeneration = clearGen
+        XCTAssertGreaterThan(clearGen, finalGen)
+        XCTAssertEqual(session.model, .empty)
+        XCTAssertNil(session.image)
+
+        // Verify directory preview execution threads showHidden and sortOptions through EffectExecutor.
+        let subDir = root.appendingPathComponent("dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try Data("h".utf8).write(to: subDir.appendingPathComponent(".dot"))
+        try Data(repeating: 0x61, count: 50).write(to: subDir.appendingPathComponent("large.txt"))
+        try Data(repeating: 0x62, count: 5).write(to: subDir.appendingPathComponent("tiny.txt"))
+
+        let dirEntry = FileEntry(name: "dir", fullPath: subDir.path, kind: .directory)
+        session.prepareLoad(for: dirEntry, terminalSize: wideFinal)
+        session.activeGeneration = await executor.execute(
+            .loadPreview(dirEntry),
+            terminalSize: wideFinal,
+            previewRect: nil,
+            showHidden: true,
+            sortOptions: SortOptions(key: .size, ascending: false)
+        )
+        let rawDir = await collector.popPreview(timeout: .seconds(2))
+        let dirPayload = try XCTUnwrap(rawDir)
+        XCTAssertTrue(session.accept(dirPayload, selectedEntry: dirEntry))
+        guard case .directory(let previewEntries, let totalCount) = session.model else {
+            return XCTFail("Expected directory preview model, got \(session.model)")
+        }
+        XCTAssertEqual(totalCount, 3)
+        XCTAssertEqual(previewEntries.map(\.name), ["large.txt", "tiny.txt", ".dot"])
+
+        await executor.cancelAll()
+        consumerTask.cancel()
+        continuation.finish()
+    }
+
+    private func createTestPNG(at url: URL, width: Int, height: Int) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ThumbnailError.encodingFailed
+        }
+        context.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        guard let cgImage = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                  url as CFURL,
+                  UTType.png.identifier as CFString,
+                  1,
+                  nil
+              )
+        else {
+            throw ThumbnailError.encodingFailed
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw ThumbnailError.encodingFailed
+        }
     }
 }
