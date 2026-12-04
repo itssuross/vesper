@@ -251,4 +251,157 @@ final class PreviewAdapterTests: XCTestCase {
         XCTAssertEqual(layer.renderedPlacement, PaneRect(x: 60, y: 9, width: 50, height: 14))
         XCTAssertTrue(fallbackOut.contains("c=50,r=14,C=1"))
     }
+
+    func testPackageMetadataOmitsZeroByteSize() {
+        let appMeta = PreviewMetadata(
+            typeIdentifier: "com.apple.application-bundle",
+            typeDescription: "Application",
+            byteSize: 0,
+            permissions: 0o755
+        )
+        let adaptedApp = PreviewAdapter.adapt(
+            PreviewResult(path: "/Applications/Demo.app", kind: .directory, content: .metadataOnly(appMeta)),
+            entryKind: .directory
+        )
+        XCTAssertEqual(
+            adaptedApp.model,
+            .metadata(lines: [
+                "Type: Application",
+                "Mode: drwxr-xr-x",
+            ])
+        )
+
+        let symlinkMeta = PreviewMetadata(
+            typeIdentifier: "com.apple.application-bundle",
+            typeDescription: "Application",
+            byteSize: 0,
+            permissions: 0o755,
+            symlinkTarget: "/Applications/Demo.app"
+        )
+        let adaptedSymlink = PreviewAdapter.adapt(
+            PreviewResult(path: "/tmp/DemoLink.app", kind: .directory, content: .metadataOnly(symlinkMeta)),
+            entryKind: .symlink
+        )
+        XCTAssertEqual(
+            adaptedSymlink.model,
+            .metadata(lines: [
+                "Type: Application",
+                "Mode: lrwxr-xr-x",
+                "Target: /Applications/Demo.app",
+            ])
+        )
+    }
+
+    func testPreviewSessionStateDiscardsStaleGenerationsAndTracksResizeGeometry() {
+        let entry = FileEntry(
+            name: "photo.png",
+            fullPath: "/tmp/photo.png",
+            kind: .file,
+            size: 512,
+            modifiedSeconds: 1_700_000_000,
+            modifiedNanoseconds: 42
+        )
+        let imgMeta = PreviewMetadata(
+            typeIdentifier: "public.png",
+            typeDescription: "PNG image",
+            byteSize: 512,
+            permissions: 0o644
+        )
+        let image = PreviewImage(pngBytes: [0x89, 0x50, 0x4E, 0x47], pixelWidth: 200, pixelHeight: 150)
+        let imageResult = PreviewResult(path: entry.fullPath, kind: .image, content: .image(image, metadata: imgMeta))
+        let metaResult = PreviewResult(path: entry.fullPath, kind: .image, content: .metadataOnly(imgMeta))
+
+        let wide = TerminalSize(rows: 30, cols: 120, xPixel: 1200, yPixel: 600)
+        let narrow = TerminalSize(rows: 24, cols: 35, xPixel: 350, yPixel: 480)
+
+        var session = PreviewSessionState(lastGeometry: PreviewGeometry(terminalSize: wide))
+        session.prepareLoad(for: entry, terminalSize: wide)
+        session.activeGeneration = 2
+
+        let staleGen = PreviewLoadedPayload(
+            generation: 1,
+            path: entry.fullPath,
+            modifiedSeconds: entry.modifiedSeconds,
+            modifiedNanoseconds: entry.modifiedNanoseconds,
+            size: entry.size,
+            result: imageResult
+        )
+        XCTAssertFalse(session.accept(staleGen, selectedEntry: entry))
+
+        let staleNano = PreviewLoadedPayload(
+            generation: 2,
+            path: entry.fullPath,
+            modifiedSeconds: entry.modifiedSeconds,
+            modifiedNanoseconds: 99,
+            size: entry.size,
+            result: imageResult
+        )
+        XCTAssertFalse(session.accept(staleNano, selectedEntry: entry))
+
+        let staleSize = PreviewLoadedPayload(
+            generation: 2,
+            path: entry.fullPath,
+            modifiedSeconds: entry.modifiedSeconds,
+            modifiedNanoseconds: entry.modifiedNanoseconds,
+            size: 999,
+            result: imageResult
+        )
+        XCTAssertFalse(session.accept(staleSize, selectedEntry: entry))
+
+        let fresh = PreviewLoadedPayload(
+            generation: 2,
+            path: entry.fullPath,
+            modifiedSeconds: entry.modifiedSeconds,
+            modifiedNanoseconds: entry.modifiedNanoseconds,
+            size: entry.size,
+            result: imageResult
+        )
+        XCTAssertTrue(session.accept(fresh, selectedEntry: entry))
+        XCTAssertNotNil(session.image)
+
+        // Duplicate resize with identical geometry does not trigger redundant reload.
+        XCTAssertFalse(session.handleResize(to: wide, selectedEntry: entry))
+        XCTAssertNotNil(session.image)
+
+        // Wide -> narrow (< 40 cols) clears image and triggers reload; narrow -> wide triggers reload even when image is nil.
+        XCTAssertTrue(session.handleResize(to: narrow, selectedEntry: entry))
+        XCTAssertNil(session.image)
+        session.activeGeneration = 3
+        XCTAssertTrue(
+            session.accept(
+                PreviewLoadedPayload(
+                    generation: 3,
+                    path: entry.fullPath,
+                    modifiedSeconds: entry.modifiedSeconds,
+                    modifiedNanoseconds: entry.modifiedNanoseconds,
+                    size: entry.size,
+                    result: metaResult
+                ),
+                selectedEntry: entry
+            )
+        )
+        XCTAssertNil(session.image)
+
+        XCTAssertTrue(session.handleResize(to: wide, selectedEntry: entry))
+        session.activeGeneration = 4
+        XCTAssertTrue(
+            session.accept(
+                PreviewLoadedPayload(
+                    generation: 4,
+                    path: entry.fullPath,
+                    modifiedSeconds: entry.modifiedSeconds,
+                    modifiedNanoseconds: entry.modifiedNanoseconds,
+                    size: entry.size,
+                    result: imageResult
+                ),
+                selectedEntry: entry
+            )
+        )
+        XCTAssertNotNil(session.image)
+
+        session.prepareLoad(for: nil, terminalSize: wide)
+        XCTAssertEqual(session.model, .empty)
+        XCTAssertNil(session.image)
+        XCTAssertNil(session.displayedPath)
+    }
 }
