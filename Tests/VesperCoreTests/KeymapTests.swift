@@ -22,6 +22,7 @@ final class KeymapTests: XCTestCase {
         XCTAssertEqual(keymap.resolve([key("s")]), .matched(.cycleSortKey))
         XCTAssertEqual(keymap.resolve([key("S")]), .matched(.toggleSortDirection))
         XCTAssertEqual(keymap.resolve([key(" ")]), .matched(.toggleMark))
+        XCTAssertEqual(keymap.resolve([key("u")]), .matched(.clearMarks))
         XCTAssertEqual(keymap.resolve([KeyEvent(code: .escape)]), .matched(.dismissModal))
         XCTAssertEqual(keymap.resolve([key("/")]), .matched(.openFilter))
         XCTAssertEqual(keymap.resolve([key("?")]), .matched(.openHelp))
@@ -56,7 +57,7 @@ final class KeymapTests: XCTestCase {
 
     func testModifierDistinction() {
         XCTAssertEqual(keymap.resolve([key("u", modifiers: .control)]), .matched(.pageUp))
-        XCTAssertEqual(keymap.resolve([key("u")]), .unmatched)
+        XCTAssertEqual(keymap.resolve([key("u")]), .matched(.clearMarks))
         XCTAssertEqual(keymap.resolve([key("u", modifiers: .alt)]), .unmatched)
 
         XCTAssertEqual(keymap.resolve([key("d", modifiers: .control)]), .matched(.pageDown))
