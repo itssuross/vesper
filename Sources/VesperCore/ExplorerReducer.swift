@@ -37,12 +37,12 @@ public enum ExplorerReducer {
             if selected.isNavigableDirectory {
                 state.selectionMemory[state.currentPath] = selected.name
                 let previousPath = state.currentPath
-                let previousEntries = state.visibleEntries
+                let previousRawEntries = state.rawEntries
                 return navigate(
                     state: &state,
                     to: selected.fullPath,
                     reusedParentPath: previousPath,
-                    reusedParentEntries: previousEntries
+                    reusedParentRawEntries: previousRawEntries
                 )
             }
             return [.openFile(selected.fullPath)]
@@ -66,6 +66,7 @@ public enum ExplorerReducer {
         case .toggleHidden:
             state.showHidden.toggle()
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
+            recomputeParentEntries(state: &state)
             state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
@@ -75,12 +76,14 @@ public enum ExplorerReducer {
                 state.sortOptions.key = allKeys[(idx + 1) % allKeys.count]
             }
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
+            recomputeParentEntries(state: &state)
             state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .toggleSortDirection:
             state.sortOptions.ascending.toggle()
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
+            recomputeParentEntries(state: &state)
             state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
@@ -145,6 +148,10 @@ public enum ExplorerReducer {
                 return []
             case .normal:
                 state.statusMessage = nil
+                state.statusIsError = false
+                if !state.markedPaths.isEmpty {
+                    state.markedPaths.removeAll()
+                }
                 return []
             }
 
@@ -155,6 +162,7 @@ public enum ExplorerReducer {
             state.pendingCutPaths = []
             state.markedPaths.removeAll()
             state.statusMessage = "Yanked \(targets.count) item\(targets.count == 1 ? "" : "s")"
+            state.statusIsError = false
             return [.syncSystemClipboard(targets)]
 
         case .cut:
@@ -164,6 +172,7 @@ public enum ExplorerReducer {
             state.pendingCutPaths = []
             state.markedPaths.removeAll()
             state.statusMessage = "Cut \(targets.count) item\(targets.count == 1 ? "" : "s")"
+            state.statusIsError = false
             return [.syncSystemClipboard(targets)]
 
         case .paste:
@@ -177,6 +186,7 @@ public enum ExplorerReducer {
                 }
                 guard !movablePaths.isEmpty else {
                     state.statusMessage = "Items already in current directory"
+                    state.statusIsError = false
                     return []
                 }
                 state.pendingCutPaths = movablePaths
@@ -232,7 +242,8 @@ public enum ExplorerReducer {
                   ExplorerState.normalizePath(path) == parentPath else {
                 return []
             }
-            state.parentEntries = state.sortOptions.apply(to: entries, showHidden: state.showHidden)
+            state.rawParentEntries = entries
+            recomputeParentEntries(state: &state)
             return []
 
         case .previewDirectoryLoaded(let path, let entries):
@@ -247,8 +258,14 @@ public enum ExplorerReducer {
             guard ExplorerState.normalizePath(path) == state.currentPath else {
                 return []
             }
+            state.rawEntries = []
+            state.visibleEntries = []
+            state.previewEntries = []
+            state.selectedIndex = 0
+            state.scrollOffset = 0
             state.statusMessage = message
-            return []
+            state.statusIsError = true
+            return [.loadPreview(nil)]
 
         case .operationCompleted(let message):
             if !state.pendingCutPaths.isEmpty {
@@ -260,6 +277,7 @@ public enum ExplorerReducer {
                 state.pendingCutPaths = []
             }
             state.statusMessage = message
+            state.statusIsError = false
             var effects: [ExplorerEffect] = [.loadDirectory(state.currentPath)]
             if let parent = state.parentPath {
                 effects.append(.loadParent(parent))
@@ -269,6 +287,7 @@ public enum ExplorerReducer {
         case .operationFailed(let message):
             state.pendingCutPaths = []
             state.statusMessage = message
+            state.statusIsError = true
             return []
 
         case .terminalResized(let cols, let rows):
@@ -312,7 +331,7 @@ public enum ExplorerReducer {
         state: inout ExplorerState,
         to rawPath: String,
         reusedParentPath: String? = nil,
-        reusedParentEntries: [FileEntry] = []
+        reusedParentRawEntries: [FileEntry] = []
     ) -> [ExplorerEffect] {
         let normalized = ExplorerState.normalizePath(rawPath)
         let newParent = ExplorerState.parentDirectory(of: normalized)
@@ -320,8 +339,10 @@ public enum ExplorerReducer {
         state.currentPath = normalized
         state.parentPath = newParent
         if let reusedParentPath, newParent == reusedParentPath {
-            state.parentEntries = reusedParentEntries
+            state.rawParentEntries = reusedParentRawEntries
+            recomputeParentEntries(state: &state)
         } else {
+            state.rawParentEntries = []
             state.parentEntries = []
         }
         state.rawEntries = []
@@ -331,12 +352,21 @@ public enum ExplorerReducer {
         state.scrollOffset = 0
         state.mode = .normal
         state.statusMessage = nil
+        state.statusIsError = false
 
         var effects: [ExplorerEffect] = [.loadDirectory(normalized)]
         if let newParent {
             effects.append(.loadParent(newParent))
         }
+        effects.append(.loadPreview(nil))
         return effects
+    }
+
+    private static func recomputeParentEntries(state: inout ExplorerState) {
+        state.parentEntries = state.sortOptions.apply(
+            to: state.rawParentEntries,
+            showHidden: state.showHidden
+        )
     }
 
     private static func recomputeVisibleEntries(
