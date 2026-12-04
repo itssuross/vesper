@@ -67,7 +67,6 @@ public enum ExplorerReducer {
             state.showHidden.toggle()
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
             recomputeParentEntries(state: &state)
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .cycleSortKey:
@@ -77,14 +76,12 @@ public enum ExplorerReducer {
             }
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
             recomputeParentEntries(state: &state)
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .toggleSortDirection:
             state.sortOptions.ascending.toggle()
             recomputeVisibleEntries(state: &state, preferredName: state.selectedEntry?.name)
             recomputeParentEntries(state: &state)
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .toggleMark:
@@ -111,7 +108,6 @@ public enum ExplorerReducer {
             let previousName = state.selectedEntry?.name
             state.mode = .filter(query: query)
             recomputeVisibleEntries(state: &state, preferredName: previousName)
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .confirmFilter:
@@ -121,14 +117,12 @@ public enum ExplorerReducer {
             if let current = state.selectedEntry {
                 state.selectionMemory[state.currentPath] = current.name
             }
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .cancelFilter:
             let preferred = state.selectedEntry?.name ?? state.selectionMemory[state.currentPath]
             state.mode = .normal
             recomputeVisibleEntries(state: &state, preferredName: preferred)
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .openHelp:
@@ -141,7 +135,6 @@ public enum ExplorerReducer {
                 let preferred = state.selectedEntry?.name ?? state.selectionMemory[state.currentPath]
                 state.mode = .normal
                 recomputeVisibleEntries(state: &state, preferredName: preferred)
-                state.previewEntries = []
                 return [.loadPreview(state.selectedEntry)]
             case .help, .confirmTrash:
                 state.mode = .normal
@@ -234,7 +227,6 @@ public enum ExplorerReducer {
             if let selected = state.selectedEntry {
                 state.selectionMemory[state.currentPath] = selected.name
             }
-            state.previewEntries = []
             return [.loadPreview(state.selectedEntry)]
 
         case .parentLoaded(let path, let entries):
@@ -246,12 +238,7 @@ public enum ExplorerReducer {
             recomputeParentEntries(state: &state)
             return []
 
-        case .previewDirectoryLoaded(let path, let entries):
-            guard let selected = state.selectedEntry,
-                  ExplorerState.normalizePath(path) == ExplorerState.normalizePath(selected.fullPath) else {
-                return []
-            }
-            state.previewEntries = state.sortOptions.apply(to: entries, showHidden: state.showHidden)
+        case .previewDirectoryLoaded:
             return []
 
         case .directoryLoadFailed(let path, let message):
@@ -260,7 +247,6 @@ public enum ExplorerReducer {
             }
             state.rawEntries = []
             state.visibleEntries = []
-            state.previewEntries = []
             state.selectedIndex = 0
             state.scrollOffset = 0
             state.statusMessage = message
@@ -323,7 +309,6 @@ public enum ExplorerReducer {
             state.selectionMemory[state.currentPath] = selected.name
         }
         guard clamped != previous else { return [] }
-        state.previewEntries = []
         return [.loadPreview(state.selectedEntry)]
     }
 
@@ -347,7 +332,6 @@ public enum ExplorerReducer {
         }
         state.rawEntries = []
         state.visibleEntries = []
-        state.previewEntries = []
         state.selectedIndex = 0
         state.scrollOffset = 0
         state.mode = .normal
