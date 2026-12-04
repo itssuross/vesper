@@ -302,6 +302,98 @@ final class PreviewCacheAndPipelineTests: XCTestCase {
         XCTAssertTrue(loopMeta.typeDescription.localizedCaseInsensitiveContains("loop"))
     }
 
+    func testCacheKeyDistinguishesTextLineAndByteBudgets() async throws {
+        let cache = PreviewCache(maxEntries: 16, maxBytes: 1024 * 1024)
+        let pipeline = PreviewPipeline(cache: cache)
+
+        let textURL = tempDir.appendingPathComponent("long.txt")
+        let body = (1...60).map { "line-\($0)" }.joined(separator: "\n") + "\n"
+        try Data(body.utf8).write(to: textURL)
+
+        let entry = FileEntry(
+            name: "long.txt",
+            fullPath: textURL.path,
+            kind: .file,
+            size: Int64(body.utf8.count),
+            modifiedSeconds: 100,
+            modifiedNanoseconds: 0
+        )
+
+        let shortKey = PreviewCacheKey(request: PreviewRequest(entry: entry, maxTextLines: 40, maxTextBytes: 65_536))
+        let tallKey = PreviewCacheKey(request: PreviewRequest(entry: entry, maxTextLines: 80, maxTextBytes: 65_536))
+        let smallByteKey = PreviewCacheKey(request: PreviewRequest(entry: entry, maxTextLines: 80, maxTextBytes: 64))
+        XCTAssertNotEqual(shortKey, tallKey)
+        XCTAssertNotEqual(tallKey, smallByteKey)
+
+        let shortResult = await pipeline.load(PreviewRequest(entry: entry, maxTextLines: 40))
+        guard case .text(let shortLines, let shortTruncated) = shortResult.content else {
+            return XCTFail("Expected truncated text preview")
+        }
+        XCTAssertEqual(shortLines.count, 40)
+        XCTAssertTrue(shortTruncated)
+
+        let tallResult = await pipeline.load(PreviewRequest(entry: entry, maxTextLines: 80))
+        guard case .text(let tallLines, let tallTruncated) = tallResult.content else {
+            return XCTFail("Expected full text preview after line budget increase")
+        }
+        XCTAssertEqual(tallLines.count, 60)
+        XCTAssertFalse(tallTruncated)
+    }
+
+    func testDirectoryPreviewHonorsShowHiddenAndSortOptionsAndCacheKeys() async throws {
+        let subDir = tempDir.appendingPathComponent("synced", isDirectory: true)
+        let nestedDir = subDir.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: subDir.appendingPathComponent(".hidden"))
+        try Data(repeating: 0x61, count: 10).write(to: subDir.appendingPathComponent("small.txt"))
+        try Data(repeating: 0x62, count: 100).write(to: subDir.appendingPathComponent("big.txt"))
+
+        let dirEntry = FileEntry(name: "synced", fullPath: subDir.path, kind: .directory)
+        let pipeline = PreviewPipeline()
+
+        let defaultHiddenFalse = await pipeline.load(
+            PreviewRequest(entry: dirEntry, showHidden: false, sortOptions: .default)
+        )
+        guard case .directory(let hiddenFalseEntries, let hiddenFalseCount) = defaultHiddenFalse.content else {
+            return XCTFail("Expected directory preview")
+        }
+        XCTAssertEqual(hiddenFalseCount, 3)
+        XCTAssertEqual(hiddenFalseEntries.map(\.name), ["nested", "big.txt", "small.txt"])
+
+        let hiddenTrue = await pipeline.load(
+            PreviewRequest(entry: dirEntry, showHidden: true, sortOptions: .default)
+        )
+        guard case .directory(let hiddenTrueEntries, let hiddenTrueCount) = hiddenTrue.content else {
+            return XCTFail("Expected directory preview with hidden entries")
+        }
+        XCTAssertEqual(hiddenTrueCount, 4)
+        XCTAssertEqual(hiddenTrueEntries.map(\.name), ["nested", ".hidden", "big.txt", "small.txt"])
+
+        let sizeDesc = await pipeline.load(
+            PreviewRequest(
+                entry: dirEntry,
+                showHidden: true,
+                sortOptions: SortOptions(key: .size, ascending: false, directoriesFirst: true)
+            )
+        )
+        guard case .directory(let sizeDescEntries, _) = sizeDesc.content else {
+            return XCTFail("Expected size-descending directory preview")
+        }
+        XCTAssertEqual(sizeDescEntries.map(\.name), ["nested", "big.txt", "small.txt", ".hidden"])
+
+        let sizeAsc = await pipeline.load(
+            PreviewRequest(
+                entry: dirEntry,
+                showHidden: true,
+                sortOptions: SortOptions(key: .size, ascending: true, directoriesFirst: true)
+            )
+        )
+        guard case .directory(let sizeAscEntries, _) = sizeAsc.content else {
+            return XCTFail("Expected size-ascending directory preview")
+        }
+        XCTAssertEqual(sizeAscEntries.map(\.name), ["nested", ".hidden", "small.txt", "big.txt"])
+    }
+
     private func makeKey(path: String, width: Int = 0, height: Int = 0) -> PreviewCacheKey {
         PreviewCacheKey(
             path: path,
