@@ -134,7 +134,13 @@ public enum ExplorerView {
             // Suppress Kitty Graphics placement while a modal covers the preview pane.
             imagePlacement = nil
         case .confirmTrash(let paths):
-            ModalRenderer.renderConfirmTrashModal(buffer: &buffer, paths: paths, theme: theme)
+            ModalRenderer.renderConfirmTrashModal(
+                buffer: &buffer,
+                paths: paths,
+                currentPath: context.state.currentPath,
+                homeDirectory: context.homeDirectory,
+                theme: theme
+            )
             imagePlacement = nil
         case .normal, .filter:
             break
@@ -363,11 +369,75 @@ public enum ExplorerView {
         let leftBudget = max(0, cols - pad - rightReserved - (rightReserved > 0 ? 1 : 0))
         guard leftBudget > 0 else { return }
 
-        var leftParts: [String] = []
+        let entryInfo: String?
         if let selected = state.selectedEntry {
             let perms = Formatting.formatPermissions(selected.permissions, kind: selected.kind)
-            let size = Formatting.formatByteSize(selected.size)
-            leftParts.append("\(perms) \(size)")
+            if selected.kind == .directory {
+                if selected.isNavigableDirectory, case .directory(_, let totalCount) = context.preview {
+                    let itemLabel = totalCount == 1 ? "item" : "items"
+                    entryInfo = "\(perms)  \(totalCount) \(itemLabel)"
+                } else {
+                    entryInfo = perms
+                }
+            } else {
+                let size = Formatting.formatByteSize(selected.size)
+                entryInfo = "\(perms) \(size)"
+            }
+        } else {
+            entryInfo = nil
+        }
+
+        if state.statusIsError, let message = state.statusMessage, !message.isEmpty {
+            let messageWidth = DisplayWidth.displayWidth(of: message)
+            if let entryInfo, !entryInfo.isEmpty {
+                let infoWidth = DisplayWidth.displayWidth(of: entryInfo)
+                if infoWidth + 2 + messageWidth <= leftBudget {
+                    let written = buffer.writeString(
+                        x: pad,
+                        y: y,
+                        maxWidth: leftBudget,
+                        text: entryInfo,
+                        fg: theme.statusBar.fg,
+                        bg: theme.statusBar.bg,
+                        attrs: theme.statusBar.attrs
+                    )
+                    let errorX = pad + written + 2
+                    let errorBudget = max(0, pad + leftBudget - errorX)
+                    if errorBudget > 0 {
+                        buffer.writeString(
+                            x: errorX,
+                            y: y,
+                            maxWidth: errorBudget,
+                            text: message,
+                            fg: theme.statusError.fg,
+                            bg: theme.statusError.bg,
+                            attrs: theme.statusError.attrs
+                        )
+                    }
+                    return
+                }
+            }
+
+            let truncatedError = DisplayWidth.truncate(
+                message,
+                maxColumns: leftBudget,
+                ellipsis: context.icons.ellipsis
+            )
+            buffer.writeString(
+                x: pad,
+                y: y,
+                maxWidth: leftBudget,
+                text: truncatedError,
+                fg: theme.statusError.fg,
+                bg: theme.statusError.bg,
+                attrs: theme.statusError.attrs
+            )
+            return
+        }
+
+        var leftParts: [String] = []
+        if let entryInfo, !entryInfo.isEmpty {
+            leftParts.append(entryInfo)
         }
         if let message = state.statusMessage, !message.isEmpty {
             leftParts.append(message)
