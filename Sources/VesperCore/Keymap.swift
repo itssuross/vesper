@@ -85,6 +85,7 @@ public struct Keymap: Sendable, Equatable {
             ([key("s")], .cycleSortKey),
             ([key("S")], .toggleSortDirection),
             ([key(" ")], .toggleMark),
+            ([key("u")], .clearMarks),
             ([KeyEvent(code: .escape)], .dismissModal),
             ([key("/")], .openFilter),
             ([key("?")], .openHelp),
