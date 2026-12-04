@@ -27,7 +27,6 @@ public struct ExplorerState: Sendable, Equatable {
     public var parentEntries: [FileEntry]
     public var rawEntries: [FileEntry]
     public var visibleEntries: [FileEntry]
-    public var previewEntries: [FileEntry]
     public var selectedIndex: Int
     public var scrollOffset: Int
     public var selectionMemory: [String: String]
@@ -49,7 +48,6 @@ public struct ExplorerState: Sendable, Equatable {
         parentEntries: [FileEntry] = [],
         rawEntries: [FileEntry] = [],
         visibleEntries: [FileEntry] = [],
-        previewEntries: [FileEntry] = [],
         selectedIndex: Int = 0,
         scrollOffset: Int = 0,
         selectionMemory: [String: String] = [:],
@@ -72,7 +70,6 @@ public struct ExplorerState: Sendable, Equatable {
         self.parentEntries = parentEntries
         self.rawEntries = rawEntries
         self.visibleEntries = visibleEntries
-        self.previewEntries = previewEntries
         self.selectedIndex = selectedIndex
         self.scrollOffset = scrollOffset
         self.selectionMemory = selectionMemory
