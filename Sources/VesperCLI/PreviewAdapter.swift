@@ -16,19 +16,155 @@ public struct AdaptedPreview: Sendable, Equatable {
 public struct ActiveImagePayload: Sendable, Equatable {
     public let path: String
     public let modifiedSeconds: Int64
+    public let modifiedNanoseconds: Int32
     public let size: Int64
     public let image: PreviewImage
 
     public init(
         path: String,
         modifiedSeconds: Int64,
+        modifiedNanoseconds: Int32 = 0,
         size: Int64,
         image: PreviewImage
     ) {
         self.path = path
         self.modifiedSeconds = modifiedSeconds
+        self.modifiedNanoseconds = modifiedNanoseconds
         self.size = size
         self.image = image
+    }
+}
+
+public struct PreviewGeometry: Sendable, Equatable {
+    public let rect: PaneRect?
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let maxTextLines: Int
+
+    public init(terminalSize: TerminalSize, previewRect: PaneRect? = nil) {
+        let effectiveRect = previewRect ?? EffectExecutor.defaultPreviewImageRect(for: terminalSize)
+        self.rect = effectiveRect
+        if let rect = effectiveRect, !rect.isEmpty {
+            let px = KittyGraphics.targetPixelSize(
+                paneCols: rect.width,
+                paneRows: rect.height,
+                terminalSize: terminalSize
+            )
+            self.pixelWidth = px.width
+            self.pixelHeight = px.height
+            self.maxTextLines = max(40, min(250, rect.height + 16))
+        } else {
+            self.pixelWidth = 0
+            self.pixelHeight = 0
+            self.maxTextLines = max(40, min(250, Int(terminalSize.rows)))
+        }
+    }
+}
+
+public struct PreviewLoadedPayload: Sendable, Equatable {
+    public let generation: UInt64
+    public let path: String
+    public let modifiedSeconds: Int64
+    public let modifiedNanoseconds: Int32
+    public let size: Int64
+    public let result: PreviewResult
+
+    public init(
+        generation: UInt64,
+        path: String,
+        modifiedSeconds: Int64,
+        modifiedNanoseconds: Int32,
+        size: Int64,
+        result: PreviewResult
+    ) {
+        self.generation = generation
+        self.path = path
+        self.modifiedSeconds = modifiedSeconds
+        self.modifiedNanoseconds = modifiedNanoseconds
+        self.size = size
+        self.result = result
+    }
+}
+
+public struct PreviewSessionState: Sendable, Equatable {
+    public var model: PreviewPaneModel
+    public var image: ActiveImagePayload?
+    public var displayedPath: String?
+    public var activeGeneration: UInt64
+    public var lastGeometry: PreviewGeometry?
+
+    public init(
+        model: PreviewPaneModel = .empty,
+        image: ActiveImagePayload? = nil,
+        displayedPath: String? = nil,
+        activeGeneration: UInt64 = 0,
+        lastGeometry: PreviewGeometry? = nil
+    ) {
+        self.model = model
+        self.image = image
+        self.displayedPath = displayedPath
+        self.activeGeneration = activeGeneration
+        self.lastGeometry = lastGeometry
+    }
+
+    public mutating func prepareLoad(for entry: FileEntry?, terminalSize: TerminalSize) {
+        lastGeometry = PreviewGeometry(terminalSize: terminalSize)
+        if let entry {
+            if displayedPath != entry.fullPath {
+                displayedPath = entry.fullPath
+                model = .loading
+                image = nil
+            }
+        } else {
+            displayedPath = nil
+            model = .empty
+            image = nil
+        }
+    }
+
+    public mutating func handleResize(
+        to newSize: TerminalSize,
+        selectedEntry: FileEntry?
+    ) -> Bool {
+        let newGeometry = PreviewGeometry(terminalSize: newSize)
+        let changed = (lastGeometry != newGeometry)
+        lastGeometry = newGeometry
+        guard changed, selectedEntry != nil else {
+            return false
+        }
+        image = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func accept(
+        _ payload: PreviewLoadedPayload,
+        selectedEntry: FileEntry?
+    ) -> Bool {
+        guard payload.generation == activeGeneration,
+              let selected = selectedEntry,
+              ExplorerState.normalizePath(payload.path) == ExplorerState.normalizePath(selected.fullPath),
+              payload.modifiedSeconds == selected.modifiedSeconds,
+              payload.modifiedNanoseconds == selected.modifiedNanoseconds,
+              payload.size == selected.size else {
+            return false
+        }
+
+        let adapted = PreviewAdapter.adapt(payload.result, entryKind: selected.kind)
+        displayedPath = selected.fullPath
+        model = adapted.model
+        if let adaptedImage = adapted.image {
+            image = ActiveImagePayload(
+                path: selected.fullPath,
+                modifiedSeconds: payload.modifiedSeconds,
+                modifiedNanoseconds: payload.modifiedNanoseconds,
+                size: payload.size,
+                image: adaptedImage
+            )
+        } else {
+            image = nil
+        }
+        return true
     }
 }
 
@@ -64,7 +200,11 @@ public enum PreviewAdapter {
 
         case .metadataOnly(let metadata):
             let kind = resolveKind(resultKind: result.kind, metadata: metadata, override: entryKind)
-            let lines = formatMetadataLines(metadata, kind: kind)
+            let lines = formatMetadataLines(
+                metadata,
+                kind: kind,
+                omitSize: kind == .directory || result.kind == .directory
+            )
             return AdaptedPreview(model: .metadata(lines: lines))
 
         case .error(let message):
@@ -74,15 +214,18 @@ public enum PreviewAdapter {
 
     public static func formatMetadataLines(
         _ metadata: PreviewMetadata,
-        kind: EntryKind = .file
+        kind: EntryKind = .file,
+        omitSize: Bool = false
     ) -> [String] {
         let effectiveKind: EntryKind = metadata.symlinkTarget != nil ? .symlink : kind
         let typeLabel = metadata.typeDescription.isEmpty ? metadata.typeIdentifier : metadata.typeDescription
         var lines = [
             "Type: \(typeLabel)",
-            "Size: \(Formatting.formatByteSize(metadata.byteSize))",
-            "Mode: \(Formatting.formatPermissions(metadata.permissions, kind: effectiveKind))",
         ]
+        if !omitSize && kind != .directory {
+            lines.append("Size: \(Formatting.formatByteSize(metadata.byteSize))")
+        }
+        lines.append("Mode: \(Formatting.formatPermissions(metadata.permissions, kind: effectiveKind))")
         if let target = metadata.symlinkTarget, !target.isEmpty {
             lines.append("Target: \(target)")
         }
@@ -138,6 +281,7 @@ public struct KittyImageLayerState: Sendable, Equatable {
     public private(set) var renderedPath: String?
     public private(set) var renderedPlacement: PaneRect?
     public private(set) var renderedModifiedSeconds: Int64?
+    public private(set) var renderedModifiedNanoseconds: Int32?
     public private(set) var renderedSize: Int64?
     public private(set) var renderedPixelWidth: Int?
     public private(set) var renderedPixelHeight: Int?
@@ -201,6 +345,7 @@ public struct KittyImageLayerState: Sendable, Equatable {
            renderedPath == candidate.path,
            renderedPlacement == fitted,
            renderedModifiedSeconds == candidate.modifiedSeconds,
+           renderedModifiedNanoseconds == candidate.modifiedNanoseconds,
            renderedSize == candidate.size,
            renderedPixelWidth == candidate.image.pixelWidth,
            renderedPixelHeight == candidate.image.pixelHeight,
@@ -229,6 +374,7 @@ public struct KittyImageLayerState: Sendable, Equatable {
         renderedPath = candidate.path
         renderedPlacement = fitted
         renderedModifiedSeconds = candidate.modifiedSeconds
+        renderedModifiedNanoseconds = candidate.modifiedNanoseconds
         renderedSize = candidate.size
         renderedPixelWidth = candidate.image.pixelWidth
         renderedPixelHeight = candidate.image.pixelHeight
@@ -247,6 +393,7 @@ public struct KittyImageLayerState: Sendable, Equatable {
         renderedPath = nil
         renderedPlacement = nil
         renderedModifiedSeconds = nil
+        renderedModifiedNanoseconds = nil
         renderedSize = nil
         renderedPixelWidth = nil
         renderedPixelHeight = nil
